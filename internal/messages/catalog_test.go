@@ -192,3 +192,27 @@ func TestTorrentCardLinkKeyRemoved(t *testing.T) {
 		t.Errorf("Load() error = %v, want one naming torrent.card.link", err)
 	}
 }
+
+func TestEmailRoutingSyncTexts(t *testing.T) {
+	cat := mustLoad(t, nil)
+	tests := []struct {
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{key: "email_routing_sync.created_header", vars: map[string]string{"count": "2"}, want: "📧 <b>Email Routing destinations created</b> (2)"},
+		{key: "email_routing_sync.created_item", vars: map[string]string{"email": "a@example.com"}, want: "• <code>a@example.com</code>"},
+		{key: "email_routing_sync.more_items", vars: map[string]string{"count": "3"}, want: "… and 3 more"},
+		{key: "email_routing_sync.created_footer", want: "Users must open the verification link sent by Cloudflare."},
+		{key: "email_routing_sync.limit_warning", vars: map[string]string{"total": "185", "limit": "200"}, want: "⚠️ Approaching Cloudflare destination limit: 185/200 addresses used."},
+		{key: "email_routing_sync.failed", vars: map[string]string{"stage": "lldap"}, want: "❌ <b>Email Routing sync failed</b> (lldap). Check the hub logs."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			got, err := cat.Render(tt.key, tt.vars)
+			if err != nil || got != tt.want {
+				t.Errorf("Render(%s) = %q, %v; want %q", tt.key, got, err, tt.want)
+			}
+		})
+	}
+}

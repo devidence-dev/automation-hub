@@ -145,3 +145,10 @@ torrent:
     button: "Open on IMDb"
     separator: " · "
     tags_separator: ", "
+email_routing_sync:
+  created_header: "📧 <b>Email Routing destinations created</b> ({count})"
+  created_item: "• <code>{email}</code>"
+  more_items: "… and {count} more"
+  created_footer: "Users must open the verification link sent by Cloudflare."
+  limit_warning: "⚠️ Approaching Cloudflare destination limit: {total}/{limit} addresses used."
+  failed: "❌ <b>Email Routing sync failed</b> ({stage}). Check the hub logs."

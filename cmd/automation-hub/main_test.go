@@ -316,3 +316,40 @@ func TestNewKubeClientNilWhenUnconfigured(t *testing.T) {
 		t.Errorf("newKubeClient() = %#v, want a nil interface without restarts or jobs", client)
 	}
 }
+
+func TestSetupEmailRoutingSync(t *testing.T) {
+	t.Run("disabled when nil", func(t *testing.T) {
+		adder := &fakeAdder{}
+		if err := setupEmailRoutingSync(&config.Config{}, noopSender{}, adder, zap.NewNop()); err != nil {
+			t.Fatalf("setupEmailRoutingSync() error = %v", err)
+		}
+		if len(adder.names) != 0 {
+			t.Errorf("registered schedules = %v, want none", adder.names)
+		}
+	})
+
+	t.Run("registers schedule when configured", func(t *testing.T) {
+		cat, err := messages.Load(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &config.Config{
+			Catalog: cat,
+			EmailRoutingSync: &config.EmailRoutingSyncConfig{
+				Schedule:       "*/15 * * * *",
+				TelegramChatID: "123",
+				ExcludeUsers:   []string{"admin", "authelia"},
+				WarnThreshold:  180,
+				LLDAP:          config.LLDAPSyncConfig{URL: "http://lldap:17170", Username: "r", Password: "p"},
+				Cloudflare:     config.CloudflareEmailSyncConfig{AccountID: "a", APIToken: "t", APIURL: "https://api.cloudflare.com/client/v4"},
+			},
+		}
+		adder := &fakeAdder{}
+		if err := setupEmailRoutingSync(cfg, noopSender{}, adder, zap.NewNop()); err != nil {
+			t.Fatalf("setupEmailRoutingSync() error = %v", err)
+		}
+		if len(adder.names) != 1 || adder.names[0] != "email_routing_sync" {
+			t.Errorf("registered schedules = %v, want [email_routing_sync]", adder.names)
+		}
+	})
+}

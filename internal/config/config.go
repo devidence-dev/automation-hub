@@ -102,6 +102,8 @@ type Config struct {
 	RestartReady RestartReadyConfig `mapstructure:"restart_ready"`
 	// DependencyReport is nil when the section is absent, which disables its webhook.
 	DependencyReport *DependencyReportConfig `mapstructure:"dependency_report"`
+	// EmailRoutingSync is nil when the section is absent, which disables the sync task.
+	EmailRoutingSync *EmailRoutingSyncConfig `mapstructure:"email_routing_sync"`
 	Hook             []WebhookConfig         `mapstructure:"hook"`
 	// Messages overrides single keys of the message catalog, with the nested keys of the defaults.
 	Messages map[string]any `mapstructure:"messages"`
@@ -464,6 +466,8 @@ func loadFrom(configPaths []string) (*Config, error) {
 	_ = viper.BindEnv("github.token")
 	_ = viper.BindEnv("telegram.bot_token")
 	_ = viper.BindEnv("workflow_bot.bot_token")
+	_ = viper.BindEnv("email_routing_sync.lldap.password")
+	_ = viper.BindEnv("email_routing_sync.cloudflare.api_token")
 	setBotDefaults()
 	setHTTPDefaults()
 
@@ -492,6 +496,9 @@ func loadFrom(configPaths []string) (*Config, error) {
 		return nil, err
 	}
 	if err := validateDependencyReport(config.DependencyReport); err != nil {
+		return nil, err
+	}
+	if err := validateEmailRoutingSync(config.EmailRoutingSync); err != nil {
 		return nil, err
 	}
 	if err := validateGitHubWebURL(config.GitHub.WebURL); err != nil {
@@ -553,6 +560,12 @@ var durationKeys = []string{
 	"github.http.keep_alive", "github.http.idle_conn_timeout",
 	"kubernetes.http.timeout", "kubernetes.http.dial_timeout", "kubernetes.http.tls_handshake_timeout",
 	"kubernetes.http.keep_alive", "kubernetes.http.idle_conn_timeout",
+	"email_routing_sync.lldap.http.timeout", "email_routing_sync.lldap.http.dial_timeout",
+	"email_routing_sync.lldap.http.tls_handshake_timeout", "email_routing_sync.lldap.http.keep_alive",
+	"email_routing_sync.lldap.http.idle_conn_timeout",
+	"email_routing_sync.cloudflare.http.timeout", "email_routing_sync.cloudflare.http.dial_timeout",
+	"email_routing_sync.cloudflare.http.tls_handshake_timeout", "email_routing_sync.cloudflare.http.keep_alive",
+	"email_routing_sync.cloudflare.http.idle_conn_timeout",
 	"restart_ready.timeout", "restart_ready.poll_interval",
 }
 
@@ -733,6 +746,9 @@ func applyDefaults(cfg *Config) {
 	applyTelegramHTTPDefaults(&cfg.Telegram.HTTP)
 	if cfg.DependencyReport != nil {
 		applyReportDefaults(cfg.DependencyReport)
+	}
+	if cfg.EmailRoutingSync != nil {
+		applyEmailRoutingSyncDefaults(cfg.EmailRoutingSync)
 	}
 }
 

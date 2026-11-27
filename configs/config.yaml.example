@@ -124,6 +124,40 @@ dependency_report:
   # export_name: "dependency-updates-{date}.yaml"  # YAML export of the dialog; must contain {date}
   # date_layout: "2006-01-02"  # Go time layout of {date}
 
+# Optional: periodically syncs lldap user emails into Cloudflare Email Routing destination addresses.
+# Only creates missing destinations; never deletes or recreates existing ones. Disabled when omitted.
+# Secrets can also be supplied via AUTOMATION_EMAIL_ROUTING_SYNC_LLDAP_PASSWORD and
+# AUTOMATION_EMAIL_ROUTING_SYNC_CLOUDFLARE_API_TOKEN.
+# email_routing_sync:
+#   schedule: "*/15 * * * *"                     # 5-field cron expression in top-level timezone
+#   telegram_chat_id: "{{TELEGRAM_ADMIN_CHAT_ID}}"
+#   exclude_users: ["admin", "authelia"]         # optional; defaults to ["admin", "authelia"]
+#   warn_threshold: 180                          # optional; warns at >= N of Cloudflare's 200 limit (0 disables)
+#   lldap:
+#     url: "http://lldap.apps.svc.cluster.local:17170"
+#     username: "{{LLDAP_READONLY_USERNAME}}"    # dedicated account in lldap_strict_readonly
+#     password: "{{LLDAP_READONLY_PASSWORD}}"
+#     http:                                      # optional, shown with defaults
+#       timeout: "15s"
+#       dial_timeout: "10s"
+#       tls_handshake_timeout: "10s"
+#       keep_alive: "30s"
+#       max_idle_conns: 100
+#       idle_conn_timeout: "90s"
+#       max_response_bytes: 1048576
+#   cloudflare:
+#     account_id: "{{CLOUDFLARE_ACCOUNT_ID}}"
+#     api_token: "{{CLOUDFLARE_EMAIL_ROUTING_TOKEN}}"  # Email Routing Addresses: Edit
+#     api_url: "https://api.cloudflare.com/client/v4"  # optional, https only
+#     http:                                      # optional, shown with defaults
+#       timeout: "30s"
+#       dial_timeout: "10s"
+#       tls_handshake_timeout: "10s"
+#       keep_alive: "30s"
+#       max_idle_conns: 100
+#       idle_conn_timeout: "90s"
+#       max_response_bytes: 1048576
+
 # Texts of the Telegram and HTML output. Optional: each key overrides one default text
 # (the defaults are in internal/messages/default.yaml). Keep the placeholders ({date}, {count}...).
 # messages:

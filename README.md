@@ -1,6 +1,6 @@
 # 🤖 Automation Hub
 
-![Go Version](https://img.shields.io/badge/Go-1.27.3-00ADD8?logo=go)
+![Go Version](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go)
 ![Docker](https://img.shields.io/badge/Docker-Required-2496ED?logo=docker&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-ARM64%20%7C%20AMD64-green)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=devidence-dev_automation-hub&metric=alert_status&token=<SONARCLOUD_BADGE_TOKEN>)](https://sonarcloud.io/summary/new_code?id=devidence-dev_automation-hub)
@@ -38,7 +38,7 @@ This project implements comprehensive **security and code quality** measures:
 
 | Component | Version | Notes |
 |-----------|---------|--------|
-| **Go** | 1.27.3 (`.go-version`) | For local development and tests |
+| **Go** | 1.27.4 (`.go-version`) | For local development and tests |
 | **Docker** | Current release | Runs the local gate and the asset generator, and builds the image |
 
 **Build targets:** ARM64 (CI builds the `arm64` binary) and AMD64 (the Dockerfile follows `TARGETARCH`)
@@ -272,6 +272,14 @@ messages:                                        # optional: override single tex
 ```
 
 Changing `timezone` moves the schedules and the report date. Without a `messages:` section, the texts are the defaults.
+
+### 📬 Cloudflare Email Routing destination sync
+
+When `email_routing_sync:` is configured, a scheduled task reads users and email addresses from lldap (via its HTTP/GraphQL API using a dedicated account in `lldap_strict_readonly`), lists existing Cloudflare Email Routing destination addresses across all pages, and creates only missing valid addresses (`POST /accounts/{account_id}/email/routing/addresses`). Existing destinations (verified or pending) are never deleted or recreated, comparisons are case-insensitive, and if either the lldap read or the Cloudflare listing fails or is partial, nothing is created.
+
+By default, users `admin` and `authelia` are excluded (configurable via `exclude_users`), users without an email or with an invalid email format are skipped, and a warning is included when total destinations reach `warn_threshold` (default `180` of Cloudflare's `200` limit). Notifications go to `telegram_chat_id` through the notifications bot (`telegram.bot_token`) only when destinations are created or a run fails; nothing is sent when there are no changes. All notification texts come from the message catalog under `email_routing_sync.*`.
+
+The secrets can be placed in `CONFIG_YAML` or injected via `AUTOMATION_EMAIL_ROUTING_SYNC_LLDAP_PASSWORD` and `AUTOMATION_EMAIL_ROUTING_SYNC_CLOUDFLARE_API_TOKEN`. In k3s, the homelab NetworkPolicies must allow egress from `automation-hub` (`internal-apps`) to `lldap` (`apps`, TCP port `17170`) and HTTPS egress (TCP port `443`) to `api.cloudflare.com`.
 
 ---
 

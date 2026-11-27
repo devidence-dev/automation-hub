@@ -18,6 +18,7 @@ import (
 	"automation-hub/internal/config"
 	"automation-hub/internal/handlers"
 	"automation-hub/internal/services/email"
+	"automation-hub/internal/services/emailsync"
 	"automation-hub/internal/services/github"
 	"automation-hub/internal/services/kube"
 	"automation-hub/internal/services/processor"
@@ -44,7 +45,15 @@ func main() {
 
 	// Initialize services
 	telegramClient := newTelegramClient(cfg, cfg.Telegram.BotToken, logger)
-	workflowBotClient, botHandler, sched := setupWorkflowBot(cfg, loc, logger)
+	lazy := &lazyScheduler{loc: loc, logger: logger}
+	workflowBotClient, botHandler := setupWorkflowBot(cfg, lazy, logger)
+	if err := setupEmailRoutingSync(cfg, telegramClient, lazy, logger); err != nil {
+		logger.Fatal("Failed to register email routing sync", zap.Error(err))
+	}
+	sched := lazy.sched
+	if sched != nil {
+		sched.Start()
+	}
 
 	// Initialize processor manager with dynamic configuration
 	processorManager, err := processor.NewProcessorManager(cfg.Email, telegramClient, logger)
@@ -75,11 +84,11 @@ func main() {
 }
 
 // setupWorkflowBot builds the command bot and its handler when any workflow,
-// restart or job is configured, registers their commands and schedules, and
-// starts the scheduler. Without commands it returns nil values.
-func setupWorkflowBot(cfg *config.Config, loc *time.Location, logger *zap.Logger) (*telegram.Client, *handlers.BotHandler, *scheduler.Scheduler) {
+// restart or job is configured, and registers their commands and schedules.
+// Without commands it returns nil values.
+func setupWorkflowBot(cfg *config.Config, adder scheduleAdder, logger *zap.Logger) (*telegram.Client, *handlers.BotHandler) {
 	if len(cfg.Workflows) == 0 && len(cfg.Restarts) == 0 && len(cfg.Jobs) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	if cfg.WorkflowBot.BotToken == "" {
 		logger.Fatal("workflow_bot bot_token is required when workflows, restarts or jobs are configured")
@@ -103,15 +112,40 @@ func setupWorkflowBot(cfg *config.Config, loc *time.Location, logger *zap.Logger
 	specs := handlers.NewCommandSpecs(deps)
 	botHandler := handlers.NewBotHandler(deps, specs)
 
-	lazy := &lazyScheduler{loc: loc, logger: logger}
-	if err := registerCommands(workflowBotClient, lazy, handlers.NewScheduledRunner(deps), specs); err != nil {
+	if err := registerCommands(workflowBotClient, adder, handlers.NewScheduledRunner(deps), specs); err != nil {
 		logger.Fatal("Failed to register bot commands", zap.Error(err))
 	}
-	sched := lazy.sched
-	if sched != nil {
-		sched.Start()
+	return workflowBotClient, botHandler
+}
+
+// setupEmailRoutingSync registers the scheduled lldap -> Cloudflare Email Routing destination sync
+// when the email_routing_sync section is configured.
+func setupEmailRoutingSync(cfg *config.Config, notifier emailsync.Notifier, adder scheduleAdder, logger *zap.Logger) error {
+	if cfg.EmailRoutingSync == nil {
+		return nil
 	}
-	return workflowBotClient, botHandler, sched
+	s := cfg.EmailRoutingSync
+	lldapClient := emailsync.NewLLDAPClient(emailsync.LLDAPConfig{
+		BaseURL:          s.LLDAP.URL,
+		Username:         s.LLDAP.Username,
+		Password:         s.LLDAP.Password,
+		HTTP:             s.LLDAP.HTTP.Settings(),
+		MaxResponseBytes: s.LLDAP.HTTP.MaxResponseBytes,
+	}, logger)
+	cfClient := emailsync.NewCloudflareClient(emailsync.CloudflareConfig{
+		AccountID:        s.Cloudflare.AccountID,
+		APIToken:         s.Cloudflare.APIToken,
+		APIURL:           s.Cloudflare.APIURL,
+		HTTP:             s.Cloudflare.HTTP.Settings(),
+		MaxResponseBytes: s.Cloudflare.HTTP.MaxResponseBytes,
+	}, logger)
+	syncer := emailsync.NewSyncer(lldapClient, cfClient, notifier, cfg.Catalog, emailsync.SyncerConfig{
+		ExcludeUsers:   s.ExcludeUsers,
+		WarnThreshold:  s.WarnThreshold,
+		Limit:          config.CloudflareEmailDestinationLimit,
+		TelegramChatID: s.TelegramChatID,
+	}, logger)
+	return adder.Add("email_routing_sync", s.Schedule, syncer.RunScheduled)
 }
 
 // menuPublisher publishes the command menu to Telegram.
