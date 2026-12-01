@@ -23,8 +23,8 @@ type CommandSpec interface {
 	Chats() []string
 	// FailureKey is the catalog key of that message.
 	FailureKey() string
-	// Run executes the command for a chat and replies in it.
-	Run(ctx context.Context, chatID string)
+	// Run executes the command for a chat and replies in it. from is the sender label, or empty when unknown.
+	Run(ctx context.Context, chatID, from string)
 	// RunScheduled executes the command without a chat. It returns the fields to log and the error.
 	RunScheduled(ctx context.Context) ([]zap.Field, error)
 }
@@ -65,12 +65,18 @@ func (c command) FailureKey() string  { return c.failureKey }
 // replier renders a catalog text and sends it to a chat.
 type replier struct {
 	messenger TelegramMessenger
+	html      HTMLMessenger
 	catalog   *messages.Catalog
 	logger    *zap.Logger
 }
 
 func newReplier(deps BotHandlerDeps) replier {
-	return replier{messenger: deps.TelegramClient, catalog: deps.Catalog, logger: deps.Logger}
+	return replier{
+		messenger: deps.TelegramClient,
+		html:      deps.HTMLClient,
+		catalog:   deps.Catalog,
+		logger:    deps.Logger,
+	}
 }
 
 func (r replier) reply(chatID, key string, vars map[string]string) {
@@ -88,6 +94,15 @@ func (r replier) send(chatID, text string) {
 	}
 	if err := r.messenger.SendMessage(chatID, text); err != nil {
 		r.logger.Error("Failed to reply to Telegram command", zap.String("chat_id", chatID), zap.Error(err))
+	}
+}
+
+func (r replier) sendHTML(chatID, text string) {
+	if r.html == nil {
+		return
+	}
+	if err := r.html.SendHTML(chatID, text); err != nil {
+		r.logger.Error("Failed to send HTML reply to Telegram command", zap.String("chat_id", chatID), zap.Error(err))
 	}
 }
 
@@ -136,6 +151,11 @@ func (d BotHandlerDeps) withDefaults() BotHandlerDeps {
 	if d.InlineClient == nil {
 		if inline, ok := d.TelegramClient.(InlineMessenger); ok {
 			d.InlineClient = inline
+		}
+	}
+	if d.HTMLClient == nil {
+		if html, ok := d.TelegramClient.(HTMLMessenger); ok {
+			d.HTMLClient = html
 		}
 	}
 	if d.DeploymentLister == nil {

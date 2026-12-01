@@ -2,18 +2,29 @@ package deploywatch
 
 import (
 	"cmp"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"automation-hub/internal/services/kube"
 )
 
-// Catalog message keys emitted by DeploymentReducer.
+// Catalog message keys emitted by DeploymentReducer and rendered by catalogNotifier.
 const (
-	KeyWatchStarted   = "watch.started"
-	KeyWatchCompleted = "watch.completed"
-	KeyWatchFailed    = "watch.failed"
-	KeyWatchTimedOut  = "watch.timed_out"
+	KeyWatchStarted            = "watch.started"
+	KeyWatchCompleted          = "watch.completed"
+	KeyWatchFailed             = "watch.failed"
+	KeyWatchTimedOut           = "watch.timed_out"
+	KeyWatchOriginLine         = "watch.origin_line"
+	KeyWatchDurationReadyLine  = "watch.duration_ready_line"
+	KeyWatchDurationFailedLine = "watch.duration_failed_line"
+	KeyWatchImageTag           = "watch.image_tag"
+	KeyWatchImageChange        = "watch.image_change"
+	KeyWatchImageSeparator     = "watch.image_separator"
+	KeyWatchCauseRestart       = "watch.cause_restart"
+	KeyWatchCauseScaled        = "watch.cause_scaled"
+	KeyWatchCauseTemplate      = "watch.cause_template"
 )
 
 const (
@@ -21,10 +32,11 @@ const (
 	reasonProgressDeadlineExceeded = "ProgressDeadlineExceeded"
 )
 
-// DeploymentReducerConfig holds the rollout timing settings from configuration.
+// DeploymentReducerConfig holds the rollout timing and annotation settings from configuration.
 type DeploymentReducerConfig struct {
-	Debounce       time.Duration
-	RolloutTimeout time.Duration
+	Debounce         time.Duration
+	RolloutTimeout   time.Duration
+	OriginAnnotation string
 }
 
 type deploymentKey struct {
@@ -37,8 +49,11 @@ type rolloutState struct {
 	name          string
 	generation    int64
 	revision      string
-	images        string
+	origin        string
+	current       kube.Deployment
+	baseline      *kube.Deployment
 	startedAt     time.Time
+	startObserved bool
 	debounceUntil time.Time
 	reportedStart bool
 	terminal      bool
@@ -48,52 +63,62 @@ type rolloutState struct {
 // DeploymentReducer is a pure state machine that tracks Kubernetes Deployment rollouts
 // and produces catalog Messages for started, completed, failed and timed out outcomes.
 type DeploymentReducer struct {
-	debounce       time.Duration
-	rolloutTimeout time.Duration
-	state          map[deploymentKey]*rolloutState
+	debounce         time.Duration
+	rolloutTimeout   time.Duration
+	originAnnotation string
+	state            map[deploymentKey]*rolloutState
 }
 
-// NewDeploymentReducer builds a DeploymentReducer with the configured debounce and timeout.
+// NewDeploymentReducer builds a DeploymentReducer with the configured debounce, timeout and origin annotation key.
 func NewDeploymentReducer(cfg DeploymentReducerConfig) *DeploymentReducer {
 	return &DeploymentReducer{
-		debounce:       cfg.Debounce,
-		rolloutTimeout: cfg.RolloutTimeout,
-		state:          make(map[deploymentKey]*rolloutState),
+		debounce:         cfg.Debounce,
+		rolloutTimeout:   cfg.RolloutTimeout,
+		originAnnotation: cfg.OriginAnnotation,
+		state:            make(map[deploymentKey]*rolloutState),
 	}
 }
 
 // Seed records initial or relisted Deployment state silently without emitting any messages.
-// A rollout already in progress at seed time has reportedStart=true (so it never sends started)
-// and startedAt=now (so rollout_timeout counts from seed time). A Deployment already at
-// ProgressDeadlineExceeded or already RolloutComplete is marked terminal and sends nothing.
+// A rollout already in progress at seed time has reportedStart=true (so it never sends started),
+// startObserved=false (so duration is omitted), baseline=nil, and startedAt=now (so rollout_timeout
+// counts from seed time). A Deployment already at ProgressDeadlineExceeded or already RolloutComplete
+// is marked terminal and sends nothing.
 func (r *DeploymentReducer) Seed(items []kube.Deployment, now time.Time) {
 	next := make(map[deploymentKey]*rolloutState, len(items))
 	for _, d := range items {
 		key := deploymentKey{namespace: d.Namespace, name: d.Name}
 		if prev, ok := r.state[key]; ok && prev.generation == d.Generation {
-			cp := *prev
-			cp.revision = deploymentRevision(d)
-			cp.images = formatImages(d.Images)
-			if !cp.terminal && (progressDeadlineExceeded(d) || d.RolloutComplete()) {
-				cp.terminal = true
-				cp.inFlight = false
-				cp.reportedStart = true
-			}
-			next[key] = &cp
+			next[key] = r.refreshSeededState(prev, d)
 			continue
 		}
-		next[key] = seedDeploymentState(d, now)
+		next[key] = r.seedDeploymentState(d, now)
 	}
 	r.state = next
 }
 
-func seedDeploymentState(d kube.Deployment, now time.Time) *rolloutState {
+func (r *DeploymentReducer) refreshSeededState(prev *rolloutState, d kube.Deployment) *rolloutState {
+	cp := *prev
+	cp.revision = deploymentRevision(d)
+	cp.origin = r.originOf(d)
+	cp.current = *cloneDeployment(d)
+	if !cp.terminal && (progressDeadlineExceeded(d) || d.RolloutComplete()) {
+		cp.terminal = true
+		cp.inFlight = false
+		cp.reportedStart = true
+		cp.baseline = nil
+	}
+	return &cp
+}
+
+func (r *DeploymentReducer) seedDeploymentState(d kube.Deployment, now time.Time) *rolloutState {
 	st := &rolloutState{
 		namespace:     d.Namespace,
 		name:          d.Name,
 		generation:    d.Generation,
 		revision:      deploymentRevision(d),
-		images:        formatImages(d.Images),
+		origin:        r.originOf(d),
+		current:       *cloneDeployment(d),
 		reportedStart: true,
 	}
 	if progressDeadlineExceeded(d) || d.RolloutComplete() {
@@ -128,23 +153,33 @@ func (r *DeploymentReducer) Apply(ev Event[kube.Deployment], now time.Time) []Me
 		return nil
 	}
 	if d.Generation > st.generation {
-		st.generation = d.Generation
-		st.revision = deploymentRevision(d)
-		st.images = formatImages(d.Images)
-		st.startedAt = now
-		st.debounceUntil = now.Add(r.debounce)
-		st.reportedStart = false
-		st.terminal = false
-		st.inFlight = true
-		return r.checkTerminal(st, d)
+		return r.applyGenerationBump(st, d, now)
 	}
 
 	st.revision = deploymentRevision(d)
-	st.images = formatImages(d.Images)
+	st.origin = r.originOf(d)
+	st.current = *cloneDeployment(d)
 	if !st.inFlight || st.terminal {
 		return nil
 	}
-	return r.checkTerminal(st, d)
+	return r.checkTerminal(st, d, now)
+}
+
+func (r *DeploymentReducer) applyGenerationBump(st *rolloutState, d kube.Deployment, now time.Time) []Message {
+	if !st.inFlight {
+		st.baseline = cloneDeployment(st.current)
+	}
+	st.generation = d.Generation
+	st.revision = deploymentRevision(d)
+	st.origin = r.originOf(d)
+	st.current = *cloneDeployment(d)
+	st.startedAt = now
+	st.startObserved = true
+	st.debounceUntil = now.Add(r.debounce)
+	st.reportedStart = false
+	st.terminal = false
+	st.inFlight = true
+	return r.checkTerminal(st, d, now)
 }
 
 func (r *DeploymentReducer) applyNew(key deploymentKey, d kube.Deployment, now time.Time) []Message {
@@ -153,13 +188,14 @@ func (r *DeploymentReducer) applyNew(key deploymentKey, d kube.Deployment, now t
 		name:       d.Name,
 		generation: d.Generation,
 		revision:   deploymentRevision(d),
-		images:     formatImages(d.Images),
+		origin:     r.originOf(d),
+		current:    *cloneDeployment(d),
 	}
 	r.state[key] = st
 	if progressDeadlineExceeded(d) {
 		st.reportedStart = true
 		st.terminal = true
-		return []Message{r.message(KeyWatchFailed, st)}
+		return []Message{r.terminalMessage(KeyWatchFailed, KeyWatchDurationFailedLine, st, now)}
 	}
 	if d.RolloutComplete() {
 		st.reportedStart = true
@@ -167,21 +203,26 @@ func (r *DeploymentReducer) applyNew(key deploymentKey, d kube.Deployment, now t
 		return nil
 	}
 	st.startedAt = now
+	st.startObserved = true
 	st.debounceUntil = now.Add(r.debounce)
 	st.inFlight = true
 	return nil
 }
 
-func (r *DeploymentReducer) checkTerminal(st *rolloutState, d kube.Deployment) []Message {
+func (r *DeploymentReducer) checkTerminal(st *rolloutState, d kube.Deployment, now time.Time) []Message {
 	if progressDeadlineExceeded(d) {
+		msg := r.terminalMessage(KeyWatchFailed, KeyWatchDurationFailedLine, st, now)
 		st.terminal = true
 		st.inFlight = false
-		return []Message{r.message(KeyWatchFailed, st)}
+		st.baseline = nil
+		return []Message{msg}
 	}
 	if d.RolloutComplete() {
+		msg := r.terminalMessage(KeyWatchCompleted, KeyWatchDurationReadyLine, st, now)
 		st.terminal = true
 		st.inFlight = false
-		return []Message{r.message(KeyWatchCompleted, st)}
+		st.baseline = nil
+		return []Message{msg}
 	}
 	return nil
 }
@@ -207,42 +248,118 @@ func (r *DeploymentReducer) Sweep(now time.Time) []Message {
 			continue
 		}
 		if now.Sub(st.startedAt) >= r.rolloutTimeout {
+			msg := r.timedOutMessage(st)
 			st.terminal = true
 			st.inFlight = false
-			msgs = append(msgs, r.timedOutMessage(st))
+			st.baseline = nil
+			msgs = append(msgs, msg)
 			continue
 		}
 		if !st.reportedStart && !now.Before(st.debounceUntil) {
 			st.reportedStart = true
-			msgs = append(msgs, r.message(KeyWatchStarted, st))
+			msgs = append(msgs, r.startedMessage(st))
 		}
 	}
 	return msgs
 }
 
-func (r *DeploymentReducer) message(key string, st *rolloutState) Message {
+func (r *DeploymentReducer) startedMessage(st *rolloutState) Message {
+	images, causes := changeCauses(st.baseline, st.current)
+	return Message{
+		Key: KeyWatchStarted,
+		Vars: dropEmptyVars(map[string]string{
+			"namespace":  st.namespace,
+			"deployment": st.name,
+			"revision":   st.revision,
+			"origin":     st.origin,
+		}),
+		Images: images,
+		Causes: causes,
+		Lines: []OptionalLine{
+			{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"},
+		},
+	}
+}
+
+func (r *DeploymentReducer) terminalMessage(key, durationLineKey string, st *rolloutState, now time.Time) Message {
+	images, causes := changeCauses(st.baseline, st.current)
+	duration := ""
+	if st.startObserved {
+		duration = formatDuration(st.startedAt, now)
+	}
 	return Message{
 		Key: key,
 		Vars: dropEmptyVars(map[string]string{
 			"namespace":  st.namespace,
 			"deployment": st.name,
 			"revision":   st.revision,
-			"images":     st.images,
+			"origin":     st.origin,
+			"duration":   duration,
 		}),
+		Images: images,
+		Causes: causes,
+		Lines: []OptionalLine{
+			{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"},
+			{Placeholder: "duration_line", Key: durationLineKey, Var: "duration"},
+		},
 	}
 }
 
 func (r *DeploymentReducer) timedOutMessage(st *rolloutState) Message {
+	images, causes := changeCauses(st.baseline, st.current)
 	return Message{
 		Key: KeyWatchTimedOut,
 		Vars: dropEmptyVars(map[string]string{
 			"namespace":  st.namespace,
 			"deployment": st.name,
 			"revision":   st.revision,
-			"images":     st.images,
 			"timeout":    r.rolloutTimeout.String(),
+			"origin":     st.origin,
 		}),
+		Images: images,
+		Causes: causes,
+		Lines: []OptionalLine{
+			{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"},
+		},
 	}
+}
+
+func (r *DeploymentReducer) originOf(d kube.Deployment) string {
+	return extractOrigin(d, r.originAnnotation)
+}
+
+// extractOrigin returns the restart origin only when the configured annotation splits at the
+// first space into a timestamp equal to d.RestartedAt and a non-empty origin string.
+func extractOrigin(d kube.Deployment, annotationKey string) string {
+	if annotationKey == "" || d.RestartedAt == "" {
+		return ""
+	}
+	raw := d.Annotations[annotationKey]
+	if raw == "" {
+		return ""
+	}
+	ts, origin, ok := strings.Cut(raw, " ")
+	if !ok || ts != d.RestartedAt {
+		return ""
+	}
+	return strings.TrimSpace(origin)
+}
+
+func formatDuration(start, end time.Time) string {
+	d := end.Sub(start).Round(time.Second)
+	if d < 0 {
+		d = 0
+	}
+	return d.String()
+}
+
+func cloneDeployment(d kube.Deployment) *kube.Deployment {
+	cp := d
+	cp.Annotations = maps.Clone(d.Annotations)
+	cp.Images = slices.Clone(d.Images)
+	cp.Containers = slices.Clone(d.Containers)
+	cp.Conditions = slices.Clone(d.Conditions)
+	return &cp
 }
 
 func progressDeadlineExceeded(d kube.Deployment) bool {

@@ -64,6 +64,60 @@ The system SHALL send one completed message for a generation when the Deployment
 #### Scenario: Completed
 - **WHEN** generation 8 of `internal-apps/automation-hub` with 2 desired replicas reports 2 updated, 2 ready and 2 available
 - **THEN** the chat receives one completed message for `automation-hub` in `internal-apps`, with revision 8
+- **AND** the message includes the duration line when the rollout start was observed (see Requirement: Duration line)
+
+### Requirement: Bot restarts in a watched namespace are reported by the watcher only
+When the bot triggers a restart in a namespace this watcher covers, the watcher SHALL send the rollout's terminal message as for any other rollout, and it is the only result message for that restart. The watcher SHALL NOT suppress or change its messages because of the restart origin; the origin is shown as an additional line (Requirement: Origin line). This resolves the duplicate of the earlier design: the bot sends only an acknowledgement (`restart-commands`).
+
+#### Scenario: One result for a bot restart
+- **WHEN** `@px1` restarts `infrastructure/github-runner` through `/restart` and the rollout completes
+- **THEN** the chat receives exactly one completed message for `github-runner` in `infrastructure`, with the origin line `Telegram /restart by @px1`
+- **AND** the bot sends no other result message for that restart
+
+#### Scenario: Restart in a namespace outside the watch
+- **WHEN** the bot restarts `media/jellyfin` and `media` is not in `kubernetes.allowed_namespaces`
+- **THEN** the watcher sends nothing for it and the bot sends its own result (`restart-commands`)
+
+### Requirement: Origin line
+A watch message SHALL show the line `👤 <origin>` only when the restart origin annotation (key `kubernetes.restart_origin_annotation`) has a timestamp equal to the pod template's `kubectl.kubernetes.io/restartedAt` of the same object. In every other case, including a missing or malformed annotation, the line SHALL be omitted, not printed empty. The origin SHALL be HTML-escaped.
+
+#### Scenario: Bot restart shows the origin
+- **WHEN** `infrastructure/github-runner` has template `restartedAt` `2026-12-01T10:00:00Z` and annotation value `2026-12-01T10:00:00Z Telegram /restart by @px1`, and it completes
+- **THEN** the completed message has the line `👤 Telegram /restart by @px1`
+
+#### Scenario: Later kubectl restart shows no stale origin
+- **WHEN** the annotation value is `2026-12-01T10:00:00Z Telegram /restart by @px1` but the template `restartedAt` is now `2026-12-02T08:00:00Z` after a `kubectl rollout restart`
+- **THEN** the started and completed messages have no origin line
+
+#### Scenario: ArgoCD sync without the bot
+- **WHEN** an ArgoCD sync changes the template and the annotation is absent
+- **THEN** the messages have no origin line and no empty placeholder text
+
+#### Scenario: Origin is escaped
+- **WHEN** the origin is `Telegram /restart by <b>x</b>`
+- **THEN** the line shows the escaped text, not an HTML tag
+
+### Requirement: Duration line
+The completed and failed messages SHALL show the time from the rollout start to the terminal state, as `⏱️ ready in <duration>` for completed and `⏱️ failed after <duration>` for failed. The duration is rounded to the second. It SHALL be omitted when the rollout start was not observed, which is the case for a rollout in flight at seed time, and SHALL NOT be printed empty. The timed out message keeps its `{timeout}` value and has no duration line.
+
+#### Scenario: Duration rendered
+- **WHEN** generation 8 starts at 10:00:00 and completes at 10:00:12
+- **THEN** the completed message has the line `⏱️ ready in 12s`
+
+#### Scenario: Failed duration
+- **WHEN** generation 5 starts at 10:00:00 and fails at 10:03:00
+- **THEN** the failed message has the line `⏱️ failed after 3m0s`
+
+#### Scenario: Seeded rollout has no duration
+- **WHEN** the bot starts with generation 7 in flight and it completes later
+- **THEN** the completed message has no duration line
+
+### Requirement: Timed out still reported during reconnect backoff
+The timeout check SHALL keep running while the watch is reconnecting, so a rollout that does not finish within `rollout_timeout` reports its timed out message even when the watch is down.
+
+#### Scenario: Timeout while the watch is down
+- **WHEN** generation 8 of `internal-apps/automation-hub` starts, the watch loses its connection for 15 minutes, and `rollout_timeout` is `10m`
+- **THEN** one timed out message is sent for generation 8 when the timeout passes, before the watch resumes
 
 ### Requirement: Failed notification
 The system SHALL send one failed message for a generation when the `Progressing` condition of the Deployment has reason `ProgressDeadlineExceeded`.
@@ -98,7 +152,7 @@ Every watch message SHALL include the Deployment name, its namespace, a revision
 - **THEN** the message shows the full image reference in the images field
 
 ### Requirement: Messages come from the catalog
-The texts of started, completed, failed and timed out messages SHALL come from the message catalog keys `watch.started`, `watch.completed`, `watch.failed` and `watch.timed_out`. A `messages:` override SHALL replace one of them. A template with a placeholder that the code does not supply SHALL fail config loading, naming the key.
+The texts of started, completed, failed and timed out messages SHALL come from the catalog keys `watch.started`, `watch.completed`, `watch.failed` and `watch.timed_out`, and the origin and duration lines from `watch.origin_line`, `watch.duration_ready_line` and `watch.duration_failed_line`. A `messages:` override SHALL replace one of them. A template with a placeholder the code does not supply SHALL fail config loading, naming the key.
 
 #### Scenario: Override replaces started text
 - **WHEN** the config sets `messages: {watch.started: "Rollout de {deployment} en {namespace}, revision {revision}."}`
@@ -142,6 +196,62 @@ A watch event that does not change the generation or the rollout state SHALL NOT
 #### Scenario: Status-only update
 - **WHEN** `internal-apps/automation-hub` generation 8 gets a MODIFIED event that only changes `status.readyReplicas` from 1 to 2 while still in progress
 - **THEN** no new message is sent
+
+### Requirement: Image lines show changes
+A watch message SHALL show each container's image tag as `old → new` when the tag changed since the rollout's baseline, and as the plain tag otherwise. Containers SHALL be matched by name. A container only in the baseline SHALL NOT be shown. A reorder alone SHALL NOT produce an arrow or a cause line. Registry or digest changes with the same tag SHALL show the plain tag. Without a baseline (a rollout in flight at seed) only plain tags are shown.
+
+#### Scenario: Image bump
+- **WHEN** `internal-apps/automation-hub` changes its container from tag `1.2.0` to `1.3.0` at generation 8
+- **THEN** the started and completed messages show the image line `🏷️ 1.2.0 → 1.3.0`
+
+#### Scenario: Registry only
+- **WHEN** the image changes from `ghcr.io/x/app:1.3.0` to `registry.local/x/app:1.3.0`
+- **THEN** the image line shows `🏷️ 1.3.0`
+
+#### Scenario: Seeded rollout
+- **WHEN** the bot starts with generation 7 in flight
+- **THEN** its image line shows only the current tag
+
+### Requirement: Cause lines
+A watch message SHALL show one line per cause that applies, in this order: `🔁 Restart` when the pod template `restartedAt` changed; `📈 Scaled <from> → <to>` when the desired replicas changed; `🧩 Pod template changed` when the generation moved and no image change, restart or scale explains it. The causes SHALL be computed from the baseline and the current Deployment.
+
+#### Scenario: Restart only
+- **WHEN** `kubectl rollout restart` changes `restartedAt` and the image is unchanged
+- **THEN** the message has one line `🔁 Restart`
+
+#### Scenario: Scale
+- **WHEN** the desired replicas change from 2 to 3 and the image is unchanged
+- **THEN** the message has the line `📈 Scaled 2 → 3`
+
+#### Scenario: Combined causes
+- **WHEN** the image changes from `1.2.0` to `1.3.0` and the bot restarts the Deployment in the same rollout
+- **THEN** the message has the image line `🏷️ 1.2.0 → 1.3.0` and the line `🔁 Restart`
+
+#### Scenario: Unknown cause
+- **WHEN** the generation moves and nothing else changes that the bot can see
+- **THEN** the message has the line `🧩 Pod template changed`
+
+#### Scenario: Helm checksum annotation
+- **WHEN** a chart adds or changes a checksum annotation on the pod template
+- **THEN** the rollout is reported with the line `🧩 Pod template changed`
+
+### Requirement: Missing values are omitted
+A value that is missing or empty SHALL omit its part of the message. No restart line is shown when neither side has `restartedAt`, no scale line when the replicas are unchanged, and no arrow when the baseline has no tag for a container. No empty text SHALL be rendered.
+
+#### Scenario: Container added
+- **WHEN** the current Deployment has a container `metrics` that the baseline does not have
+- **THEN** its image shows its plain tag and no arrow
+
+#### Scenario: Reordered containers
+- **WHEN** the containers `app` and `sidecar` swap their order in the pod template and no image changes
+- **THEN** no arrow and no cause line are shown
+
+### Requirement: ConfigMap-only changes send no message
+A change that does not bump the Deployment generation SHALL send no message. A ConfigMap or Secret change alone does not bump the generation, so it sends nothing. Field-by-field diffs of env, resources or other template fields are not shown.
+
+#### Scenario: ConfigMap change
+- **WHEN** a ConfigMap used by `internal-apps/automation-hub` changes and the Deployment generation stays the same
+- **THEN** no message is sent
 
 ### Requirement: Watch failures never stop the bot
 An API error or a failed Telegram send in the watcher SHALL be logged and SHALL NOT stop the watcher loop or the bot. A failed send SHALL NOT be retried by the watcher beyond the Telegram client's own retry policy.

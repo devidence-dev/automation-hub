@@ -1,8 +1,12 @@
 package deploywatch
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
 
 	"automation-hub/internal/services/kube"
 )
@@ -75,15 +79,30 @@ func assertStepKeys(t *testing.T, i int, step reducerStep, got []Message) {
 // assertStepVars checks revision, images and timeout on the first emitted message when the step sets them.
 func assertStepVars(t *testing.T, i int, step reducerStep, first Message) {
 	t.Helper()
+	if _, exists := first.Vars["images"]; exists {
+		t.Errorf("step %d Vars[images] should not be set, got %q", i, first.Vars["images"])
+	}
 	if step.wantRev != "" && first.Vars["revision"] != step.wantRev {
 		t.Errorf("step %d revision = %q, want %q", i, first.Vars["revision"], step.wantRev)
 	}
-	if step.wantImgs != "" && first.Vars["images"] != step.wantImgs {
-		t.Errorf("step %d images = %q, want %q", i, first.Vars["images"], step.wantImgs)
+	if step.wantImgs != "" && joinCurrentTags(first.Images) != step.wantImgs {
+		t.Errorf("step %d images = %+v, want current tags %q", i, first.Images, step.wantImgs)
 	}
 	if step.wantTO != "" && first.Vars["timeout"] != step.wantTO {
 		t.Errorf("step %d timeout = %q, want %q", i, first.Vars["timeout"], step.wantTO)
 	}
+}
+
+func joinCurrentTags(items []Item) string {
+	tags := make([]string, 0, len(items))
+	for _, it := range items {
+		if it.Key == KeyWatchImageChange {
+			tags = append(tags, it.Vars["new"])
+		} else {
+			tags = append(tags, it.Vars["tag"])
+		}
+	}
+	return strings.Join(tags, ", ")
 }
 
 func TestDeploymentReducer(t *testing.T) {
@@ -272,5 +291,402 @@ func TestSeedRollouts(t *testing.T) {
 			r.Seed(tt.seed, seedTime)
 			runReducerSteps(t, r, tt.steps)
 		})
+	}
+}
+
+type restartOriginCase struct {
+	name             string
+	originAnnotation string
+	restartedAt      string
+	annotations      map[string]string
+	wantOrigin       string
+}
+
+func TestRestartOrigin(t *testing.T) {
+	const originKey = "automation-hub.devidence.dev/restart-origin"
+	tests := []restartOriginCase{
+		{
+			name:             "matching timestamp shows origin",
+			originAnnotation: originKey,
+			restartedAt:      "2026-12-01T10:00:00Z",
+			annotations:      map[string]string{originKey: "2026-12-01T10:00:00Z Telegram /restart by @px1"},
+			wantOrigin:       "Telegram /restart by @px1",
+		},
+		{
+			name:             "later kubectl rollout restart with new restartedAt shows no origin",
+			originAnnotation: originKey,
+			restartedAt:      "2026-12-02T08:00:00Z",
+			annotations:      map[string]string{originKey: "2026-12-01T10:00:00Z Telegram /restart by @px1"},
+			wantOrigin:       "",
+		},
+		{
+			name:             "missing annotation shows no origin",
+			originAnnotation: originKey,
+			restartedAt:      "2026-12-01T10:00:00Z",
+			annotations:      nil,
+			wantOrigin:       "",
+		},
+		{
+			name:             "annotation value without a space shows no origin",
+			originAnnotation: originKey,
+			restartedAt:      "2026-12-01T10:00:00Z",
+			annotations:      map[string]string{originKey: "2026-12-01T10:00:00Z"},
+			wantOrigin:       "",
+		},
+		{
+			name:             "ArgoCD template without restartedAt shows no origin",
+			originAnnotation: originKey,
+			restartedAt:      "",
+			annotations:      map[string]string{originKey: "2026-12-01T10:00:00Z Telegram /restart by @px1"},
+			wantOrigin:       "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runRestartOriginCase(t, tt)
+		})
+	}
+}
+
+func runRestartOriginCase(t *testing.T, tt restartOriginCase) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{
+		Debounce:         10 * time.Second,
+		RolloutTimeout:   10 * time.Minute,
+		OriginAnnotation: tt.originAnnotation,
+	})
+	seed := makeDeployment("infrastructure", "github-runner", 4, 4, 1, 1, 1, 1, "4", []string{"ghcr.io/example/runner:v1"})
+	r.Seed([]kube.Deployment{seed}, t0.Add(-time.Minute))
+
+	inFlight := makeDeployment("infrastructure", "github-runner", 5, 4, 1, 0, 0, 0, "5", []string{"ghcr.io/example/runner:v1"})
+	inFlight.RestartedAt = tt.restartedAt
+	inFlight.Annotations = tt.annotations
+	r.Apply(Event[kube.Deployment]{Type: EventModified, Object: inFlight}, t0)
+
+	started := r.Sweep(t0.Add(10 * time.Second))
+	if len(started) != 1 || started[0].Vars["origin"] != tt.wantOrigin {
+		t.Fatalf("started = %+v, want origin %q", started, tt.wantOrigin)
+	}
+
+	complete := makeDeployment("infrastructure", "github-runner", 5, 5, 1, 1, 1, 1, "5", []string{"ghcr.io/example/runner:v1"})
+	complete.RestartedAt = tt.restartedAt
+	complete.Annotations = tt.annotations
+	done := r.Apply(Event[kube.Deployment]{Type: EventModified, Object: complete}, t0.Add(20*time.Second))
+	if len(done) != 1 || done[0].Vars["origin"] != tt.wantOrigin {
+		t.Fatalf("completed = %+v, want origin %q", done, tt.wantOrigin)
+	}
+}
+
+type rolloutDurationCase struct {
+	name             string
+	seededInFlight   bool
+	outcome          string // "started", "completed", "failed", "timed_out"
+	elapsed          time.Duration
+	wantKey          string
+	wantDuration     string
+	wantDurationLine string
+}
+
+func TestRolloutDuration(t *testing.T) {
+	tests := []rolloutDurationCase{
+		{
+			name:             "completed after 12s carries 12s and ready line",
+			outcome:          "completed",
+			elapsed:          12 * time.Second,
+			wantKey:          KeyWatchCompleted,
+			wantDuration:     "12s",
+			wantDurationLine: KeyWatchDurationReadyLine,
+		},
+		{
+			name:             "failed after 3 minutes carries 3m0s and failed line",
+			outcome:          "failed",
+			elapsed:          3 * time.Minute,
+			wantKey:          KeyWatchFailed,
+			wantDuration:     "3m0s",
+			wantDurationLine: KeyWatchDurationFailedLine,
+		},
+		{
+			name:             "seeded generation 7 completion carries no duration",
+			seededInFlight:   true,
+			outcome:          "completed",
+			elapsed:          30 * time.Second,
+			wantKey:          KeyWatchCompleted,
+			wantDuration:     "",
+			wantDurationLine: KeyWatchDurationReadyLine,
+		},
+		{
+			name:         "timed out carries no duration",
+			outcome:      "timed_out",
+			elapsed:      10 * time.Minute,
+			wantKey:      KeyWatchTimedOut,
+			wantDuration: "",
+		},
+		{
+			name:         "started carries no duration",
+			outcome:      "started",
+			elapsed:      10 * time.Second,
+			wantKey:      KeyWatchStarted,
+			wantDuration: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runRolloutDurationCase(t, tt)
+		})
+	}
+}
+
+func runRolloutDurationCase(t *testing.T, tt rolloutDurationCase) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{
+		Debounce:       10 * time.Second,
+		RolloutTimeout: 10 * time.Minute,
+	})
+	var gen int64 = 8
+	if tt.seededInFlight {
+		gen = 7
+		r.Seed([]kube.Deployment{makeDeployment("internal-apps", "hub", 7, 6, 1, 0, 0, 0, "7", []string{"app:v1"})}, t0)
+	} else {
+		r.Seed([]kube.Deployment{makeDeployment("internal-apps", "hub", 7, 7, 1, 1, 1, 1, "7", []string{"app:v1"})}, t0.Add(-time.Minute))
+		r.Apply(Event[kube.Deployment]{Type: EventModified, Object: makeDeployment("internal-apps", "hub", 8, 7, 1, 0, 0, 0, "8", []string{"app:v2"})}, t0)
+	}
+
+	msg := triggerDurationOutcome(t, r, gen, t0, tt)
+	if msg.Key != tt.wantKey {
+		t.Fatalf("key = %q, want %q", msg.Key, tt.wantKey)
+	}
+	if msg.Vars["duration"] != tt.wantDuration {
+		t.Errorf("duration = %q, want %q", msg.Vars["duration"], tt.wantDuration)
+	}
+	assertDurationLineKey(t, msg.Lines, tt.wantDurationLine)
+}
+
+func triggerDurationOutcome(t *testing.T, r *DeploymentReducer, gen int64, t0 time.Time, tt rolloutDurationCase) Message {
+	t.Helper()
+	at := t0.Add(tt.elapsed)
+	var msgs []Message
+	switch tt.outcome {
+	case "started", "timed_out":
+		msgs = r.Sweep(at)
+	case "completed":
+		d := makeDeployment("internal-apps", "hub", gen, gen, 1, 1, 1, 1, "8", []string{"app:v2"})
+		msgs = r.Apply(Event[kube.Deployment]{Type: EventModified, Object: d}, at)
+	case "failed":
+		d := makeDeployment("internal-apps", "hub", gen, gen, 1, 1, 0, 0, "8", []string{"app:v2"},
+			kube.DeploymentCondition{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded"})
+		msgs = r.Apply(Event[kube.Deployment]{Type: EventModified, Object: d}, at)
+	default:
+		t.Fatalf("unknown outcome %q", tt.outcome)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages (%+v), want 1", len(msgs), msgs)
+	}
+	return msgs[0]
+}
+
+func assertDurationLineKey(t *testing.T, lines []OptionalLine, wantKey string) {
+	t.Helper()
+	gotKey := ""
+	for _, line := range lines {
+		if line.Placeholder == "duration_line" {
+			gotKey = line.Key
+		}
+	}
+	if gotKey != wantKey {
+		t.Errorf("duration_line key = %q, want %q", gotKey, wantKey)
+	}
+}
+
+func TestRolloutBaseline(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	key := deploymentKey{namespace: "internal-apps", name: "automation-hub"}
+
+	t.Run("start copies previous object and two bumps keep first baseline", func(t *testing.T) {
+		r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+		gen7 := makeDeployment("internal-apps", "automation-hub", 7, 7, 2, 2, 2, 2, "7", []string{"ghcr.io/example/hub:1.0.0"})
+		r.Seed([]kube.Deployment{gen7}, t0.Add(-time.Minute))
+
+		gen8 := makeDeployment("internal-apps", "automation-hub", 8, 7, 2, 1, 1, 1, "8", []string{"ghcr.io/example/hub:1.1.0"})
+		r.Apply(Event[kube.Deployment]{Type: EventModified, Object: gen8}, t0)
+		assertBaselineGeneration(t, r.state[key].baseline, 7, "ghcr.io/example/hub:1.0.0")
+
+		gen9 := makeDeployment("internal-apps", "automation-hub", 9, 8, 2, 1, 1, 1, "9", []string{"ghcr.io/example/hub:1.2.0"})
+		r.Apply(Event[kube.Deployment]{Type: EventModified, Object: gen9}, t0.Add(4*time.Second))
+		assertBaselineGeneration(t, r.state[key].baseline, 7, "ghcr.io/example/hub:1.0.0")
+	})
+
+	t.Run("seeded in flight has nil baseline", func(t *testing.T) {
+		r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+		gen7 := makeDeployment("internal-apps", "automation-hub", 7, 6, 2, 1, 1, 1, "7", []string{"ghcr.io/example/hub:1.0.0"})
+		r.Seed([]kube.Deployment{gen7}, t0)
+		if r.state[key].baseline != nil {
+			t.Errorf("baseline = %+v, want nil for seeded in-flight rollout", r.state[key].baseline)
+		}
+	})
+
+	t.Run("rollout after completed gets completed object as new baseline", func(t *testing.T) {
+		r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+		gen7 := makeDeployment("internal-apps", "automation-hub", 7, 7, 2, 2, 2, 2, "7", []string{"ghcr.io/example/hub:1.0.0"})
+		r.Seed([]kube.Deployment{gen7}, t0.Add(-time.Minute))
+
+		gen8Done := makeDeployment("internal-apps", "automation-hub", 8, 8, 2, 2, 2, 2, "8", []string{"ghcr.io/example/hub:1.1.0"})
+		r.Apply(Event[kube.Deployment]{Type: EventModified, Object: gen8Done}, t0)
+		if r.state[key].baseline != nil {
+			t.Fatalf("baseline not cleared after terminal message: %+v", r.state[key].baseline)
+		}
+
+		gen9 := makeDeployment("internal-apps", "automation-hub", 9, 8, 2, 1, 1, 1, "9", []string{"ghcr.io/example/hub:1.2.0"})
+		r.Apply(Event[kube.Deployment]{Type: EventModified, Object: gen9}, t0.Add(time.Minute))
+		assertBaselineGeneration(t, r.state[key].baseline, 8, "ghcr.io/example/hub:1.1.0")
+	})
+}
+
+func assertBaselineGeneration(t *testing.T, baseline *kube.Deployment, wantGen int64, wantImg string) {
+	t.Helper()
+	if baseline == nil {
+		t.Fatal("baseline = nil, want non-nil")
+	}
+	if baseline.Generation != wantGen || len(baseline.Images) != 1 || baseline.Images[0] != wantImg {
+		t.Errorf("baseline = (gen=%d, images=%v), want (gen=%d, images=[%s])",
+			baseline.Generation, baseline.Images, wantGen, wantImg)
+	}
+}
+
+type watchMessagesCausesCase struct {
+	name       string
+	seed       kube.Deployment
+	next       kube.Deployment
+	seededOnly bool
+	wantImages []Item
+	wantCauses []Item
+}
+
+func TestWatchMessagesCauses(t *testing.T) {
+	stable := makeDeployment("internal-apps", "automation-hub", 7, 7, 2, 2, 2, 2, "7", []string{"ghcr.io/example/hub:1.2.0"})
+
+	imgBump := makeDeployment("internal-apps", "automation-hub", 8, 7, 2, 1, 1, 1, "8", []string{"ghcr.io/example/hub:1.3.0"})
+	restarted := makeDeployment("internal-apps", "automation-hub", 8, 7, 2, 1, 1, 1, "8", []string{"ghcr.io/example/hub:1.2.0"})
+	restarted.RestartedAt = "2026-12-01T10:00:00Z"
+	scaled := makeDeployment("internal-apps", "automation-hub", 8, 7, 3, 2, 2, 2, "8", []string{"ghcr.io/example/hub:1.2.0"})
+	seededInFlight := makeDeployment("internal-apps", "automation-hub", 7, 6, 2, 1, 1, 1, "7", []string{"ghcr.io/example/hub:1.2.0"})
+
+	tests := []watchMessagesCausesCase{
+		{
+			name:       "image bump carries change item and no cause",
+			seed:       stable,
+			next:       imgBump,
+			wantImages: []Item{{Key: KeyWatchImageChange, Vars: map[string]string{"old": "1.2.0", "new": "1.3.0"}}},
+			wantCauses: nil,
+		},
+		{
+			name:       "restart carries plain tag and restart cause",
+			seed:       stable,
+			next:       restarted,
+			wantImages: []Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "1.2.0"}}},
+			wantCauses: []Item{{Key: KeyWatchCauseRestart}},
+		},
+		{
+			name:       "scale carries plain tag and scaled cause",
+			seed:       stable,
+			next:       scaled,
+			wantImages: []Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "1.2.0"}}},
+			wantCauses: []Item{{Key: KeyWatchCauseScaled, Vars: map[string]string{"from": "2", "to": "3"}}},
+		},
+		{
+			name:       "seeded rollout carries plain tags and no causes",
+			seed:       seededInFlight,
+			seededOnly: true,
+			wantImages: []Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "1.2.0"}}},
+			wantCauses: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runWatchMessagesCausesCase(t, tt)
+		})
+	}
+}
+
+func runWatchMessagesCausesCase(t *testing.T, tt watchMessagesCausesCase) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	r.Seed([]kube.Deployment{tt.seed}, t0)
+
+	if tt.seededOnly {
+		done := tt.seed
+		done.ObservedGeneration = done.Generation
+		done.UpdatedReplicas, done.ReadyReplicas, done.AvailableReplicas = done.Replicas, done.Replicas, done.Replicas
+		msgs := r.Apply(Event[kube.Deployment]{Type: EventModified, Object: done}, t0.Add(30*time.Second))
+		assertSingleMsgItems(t, msgs, KeyWatchCompleted, tt.wantImages, tt.wantCauses)
+		return
+	}
+
+	r.Apply(Event[kube.Deployment]{Type: EventModified, Object: tt.next}, t0.Add(time.Minute))
+	started := r.Sweep(t0.Add(time.Minute + 10*time.Second))
+	assertSingleMsgItems(t, started, KeyWatchStarted, tt.wantImages, tt.wantCauses)
+
+	done := tt.next
+	done.ObservedGeneration = done.Generation
+	done.UpdatedReplicas, done.ReadyReplicas, done.AvailableReplicas = done.Replicas, done.Replicas, done.Replicas
+	completed := r.Apply(Event[kube.Deployment]{Type: EventModified, Object: done}, t0.Add(time.Minute+20*time.Second))
+	assertSingleMsgItems(t, completed, KeyWatchCompleted, tt.wantImages, tt.wantCauses)
+}
+
+func assertSingleMsgItems(t *testing.T, msgs []Message, wantKey string, wantImages, wantCauses []Item) {
+	t.Helper()
+	if len(msgs) != 1 || msgs[0].Key != wantKey {
+		t.Fatalf("msgs = %+v, want single %s", msgs, wantKey)
+	}
+	if !reflect.DeepEqual(msgs[0].Images, wantImages) {
+		t.Errorf("Images = %+v, want %+v", msgs[0].Images, wantImages)
+	}
+	if !reflect.DeepEqual(msgs[0].Causes, wantCauses) {
+		t.Errorf("Causes = %+v, want %+v", msgs[0].Causes, wantCauses)
+	}
+}
+
+func TestConfigMapOnlyNoMessage(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	dep := makeDeployment("internal-apps", "automation-hub", 7, 7, 2, 2, 2, 2, "7", []string{"ghcr.io/example/hub:1.2.0"})
+	r.Seed([]kube.Deployment{dep}, t0)
+
+	// A ConfigMap change alone does not bump the Deployment generation.
+	if msgs := r.Apply(Event[kube.Deployment]{Type: EventModified, Object: dep}, t0.Add(time.Minute)); len(msgs) != 0 {
+		t.Fatalf("Apply() emitted %+v, want none", msgs)
+	}
+	if msgs := r.Sweep(t0.Add(2 * time.Minute)); len(msgs) != 0 {
+		t.Fatalf("Sweep() emitted %+v, want none", msgs)
+	}
+}
+
+func TestHelmChecksumTemplateLine(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	stable := makeDeployment("internal-apps", "automation-hub", 7, 7, 2, 2, 2, 2, "7", []string{"ghcr.io/example/hub:1.2.0"})
+	r.Seed([]kube.Deployment{stable}, t0)
+
+	// A Helm chart pod-template checksum annotation bumps generation without changing image, replicas or restartedAt.
+	checksumRollout := makeDeployment("internal-apps", "automation-hub", 8, 7, 2, 1, 1, 1, "8", []string{"ghcr.io/example/hub:1.2.0"})
+	r.Apply(Event[kube.Deployment]{Type: EventModified, Object: checksumRollout}, t0.Add(time.Minute))
+	msgs := r.Sweep(t0.Add(time.Minute + 10*time.Second))
+	assertSingleMsgItems(t, msgs, KeyWatchStarted,
+		[]Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "1.2.0"}}},
+		[]Item{{Key: KeyWatchCauseTemplate}},
+	)
+
+	messenger := &fakeHTMLMessenger{}
+	notifier := NewCatalogNotifier(mustCatalog(t, nil), messenger, "123", zap.NewNop())
+	if err := notifier.Notify(msgs[0]); err != nil {
+		t.Fatalf("Notify() error = %v", err)
+	}
+	if len(messenger.sent) != 1 || !strings.Contains(messenger.sent[0].text, "🧩 Pod template changed") {
+		t.Errorf("rendered message = %+v, want 🧩 Pod template changed", messenger.sent)
 	}
 }

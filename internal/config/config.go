@@ -15,24 +15,29 @@ import (
 	"automation-hub/internal/services/scheduler"
 )
 
-var telegramCommandPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+var (
+	telegramCommandPattern      = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+	kubeAnnotationPrefixPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	kubeAnnotationNamePattern   = regexp.MustCompile(`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`)
+)
 
 // Config keys that more than one place uses: the defaults, the validation and the duration table.
 const (
-	keyServerReadTimeout             = "server.read_timeout"
-	keyServerWriteTimeout            = "server.write_timeout"
-	keyServerShutdownTimeout         = "server.shutdown_timeout"
-	keyTelegramPollTimeout           = "telegram.http.poll_timeout"
-	keyTelegramResponseHeaderTimeout = "telegram.http.response_header_timeout"
-	keyTelegramExpectContinueTimeout = "telegram.http.expect_continue_timeout"
-	keyTelegramRetryBackoff          = "telegram.http.retry_backoff"
-	keyTelegramMaxRetryAfter         = "telegram.http.max_retry_after"
-	keyDeploymentWatchDebounce       = "deployment_watch.debounce"
-	keyDeploymentWatchRolloutTimeout = "deployment_watch.rollout_timeout"
-	keyDeploymentWatchPollInterval   = "deployment_watch.poll_interval"
-	keyDeploymentWatchBackoffMin     = "deployment_watch.reconnect_backoff.min"
-	keyDeploymentWatchBackoffMax     = "deployment_watch.reconnect_backoff.max"
-	keyDeploymentMenuConfirmTimeout  = "deployment_menu.confirm_timeout"
+	keyServerReadTimeout                 = "server.read_timeout"
+	keyServerWriteTimeout                = "server.write_timeout"
+	keyServerShutdownTimeout             = "server.shutdown_timeout"
+	keyTelegramPollTimeout               = "telegram.http.poll_timeout"
+	keyTelegramResponseHeaderTimeout     = "telegram.http.response_header_timeout"
+	keyTelegramExpectContinueTimeout     = "telegram.http.expect_continue_timeout"
+	keyTelegramRetryBackoff              = "telegram.http.retry_backoff"
+	keyTelegramMaxRetryAfter             = "telegram.http.max_retry_after"
+	keyKubernetesRestartOriginAnnotation = "kubernetes.restart_origin_annotation"
+	keyDeploymentWatchDebounce           = "deployment_watch.debounce"
+	keyDeploymentWatchRolloutTimeout     = "deployment_watch.rollout_timeout"
+	keyDeploymentWatchPollInterval       = "deployment_watch.poll_interval"
+	keyDeploymentWatchBackoffMin         = "deployment_watch.reconnect_backoff.min"
+	keyDeploymentWatchBackoffMax         = "deployment_watch.reconnect_backoff.max"
+	keyDeploymentMenuConfirmTimeout      = "deployment_menu.confirm_timeout"
 )
 
 // Defaults for the values the config may leave out. They keep today's behavior.
@@ -68,17 +73,30 @@ const (
 	DefaultRestartPollInterval = 5 * time.Second
 )
 
+// Defaults of the deployment menu layout. Exported so handlers fall back to the same values as config.
+const (
+	DefaultDeploymentMenuColumns  = 2
+	DefaultDeploymentMenuPageSize = 20
+)
+
 // Defaults and bounds of deployment_watch and deployment_menu. They apply only when their section is present.
 const (
+	defaultRestartOriginAnnotation       = "automation-hub.devidence.dev/restart-origin"
+	maxKubeAnnotationPrefixLen           = 253
+	maxKubeAnnotationNameLen             = 63
+	maxKubeDNSLabelLen                   = 63
 	defaultDeploymentWatchDebounce       = 10 * time.Second
 	defaultDeploymentWatchRolloutTimeout = 10 * time.Minute
 	defaultDeploymentWatchPollInterval   = 15 * time.Second
 	defaultDeploymentWatchBackoffMin     = time.Second
 	defaultDeploymentWatchBackoffMax     = time.Minute
 	defaultDeploymentMenuCommand         = "restart"
-	defaultDeploymentMenuPageSize        = 8
+	defaultDeploymentMenuColumns         = DefaultDeploymentMenuColumns
+	minDeploymentMenuColumns             = 1
+	maxDeploymentMenuColumns             = 3
+	defaultDeploymentMenuPageSize        = DefaultDeploymentMenuPageSize
 	minDeploymentMenuPageSize            = 1
-	maxDeploymentMenuPageSize            = 10
+	maxDeploymentMenuPageSize            = 40
 	defaultDeploymentMenuConfirmTimeout  = 2 * time.Minute
 )
 
@@ -259,8 +277,9 @@ type GitHubConfig struct {
 
 // KubernetesConfig holds the settings of the in-cluster Kubernetes client.
 type KubernetesConfig struct {
-	HTTP              KubernetesHTTPConfig `mapstructure:"http"`
-	AllowedNamespaces []string             `mapstructure:"allowed_namespaces"`
+	HTTP                    KubernetesHTTPConfig `mapstructure:"http"`
+	AllowedNamespaces       []string             `mapstructure:"allowed_namespaces"`
+	RestartOriginAnnotation string               `mapstructure:"restart_origin_annotation"`
 }
 
 // ReconnectBackoffConfig bounds exponential reconnect delays between watch attempts.
@@ -285,6 +304,7 @@ type DeploymentMenuConfig struct {
 	Command        string        `mapstructure:"command"`
 	Description    string        `mapstructure:"description"`
 	AllowedChatIDs []string      `mapstructure:"allowed_chat_ids"`
+	Columns        int           `mapstructure:"columns"`
 	PageSize       int           `mapstructure:"page_size"`
 	ConfirmTimeout time.Duration `mapstructure:"confirm_timeout"`
 }
@@ -573,6 +593,9 @@ func validateBotSections(config *Config) error {
 	if err := validateAllowedNamespaces(config.Kubernetes.AllowedNamespaces, config.DeploymentWatch != nil || config.DeploymentMenu != nil); err != nil {
 		return err
 	}
+	if err := validateRestartOriginAnnotation(config.Kubernetes.RestartOriginAnnotation); err != nil {
+		return err
+	}
 	if err := validateDeploymentWatch(config.DeploymentWatch); err != nil {
 		return err
 	}
@@ -829,6 +852,9 @@ func applyDefaults(cfg *Config) {
 	cfg.GitHub.WebURL = strings.TrimRight(cfg.GitHub.WebURL, "/")
 	cfg.GitHub.APIURL = strings.TrimRight(cfg.GitHub.APIURL, "/")
 	applyTelegramHTTPDefaults(&cfg.Telegram.HTTP)
+	if !viper.IsSet(keyKubernetesRestartOriginAnnotation) {
+		cfg.Kubernetes.RestartOriginAnnotation = defaultRestartOriginAnnotation
+	}
 	if cfg.DependencyReport != nil {
 		applyReportDefaults(cfg.DependencyReport)
 	}
@@ -967,6 +993,9 @@ func applyDeploymentMenuDefaults(m *DeploymentMenuConfig) {
 	if !viper.IsSet("deployment_menu.command") {
 		m.Command = defaultDeploymentMenuCommand
 	}
+	if !viper.IsSet("deployment_menu.columns") {
+		m.Columns = defaultDeploymentMenuColumns
+	}
 	if !viper.IsSet("deployment_menu.page_size") {
 		m.PageSize = defaultDeploymentMenuPageSize
 	}
@@ -1020,10 +1049,52 @@ func validateDeploymentWatch(w *DeploymentWatchConfig) error {
 	return nil
 }
 
-// validateDeploymentMenu checks page_size bounds and positive confirm_timeout for deployment_menu.
+// validateRestartOriginAnnotation requires a valid Kubernetes annotation key.
+func validateRestartOriginAnnotation(key string) error {
+	if !validKubeAnnotationKey(key) {
+		return fmt.Errorf("%s %q must be a valid Kubernetes annotation key", keyKubernetesRestartOriginAnnotation, key)
+	}
+	return nil
+}
+
+// validKubeAnnotationKey reports whether key matches the Kubernetes qualified name form
+// (optional DNS-subdomain prefix, '/', then a name of at most 63 characters).
+func validKubeAnnotationKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	prefix, name, hasSlash := strings.Cut(key, "/")
+	if !hasSlash {
+		name = prefix
+	} else if !validKubeAnnotationPrefix(prefix) {
+		return false
+	}
+	if name == "" || len(name) > maxKubeAnnotationNameLen || strings.Contains(name, "/") {
+		return false
+	}
+	return kubeAnnotationNamePattern.MatchString(name)
+}
+
+func validKubeAnnotationPrefix(prefix string) bool {
+	if prefix == "" || len(prefix) > maxKubeAnnotationPrefixLen || !kubeAnnotationPrefixPattern.MatchString(prefix) {
+		return false
+	}
+	for label := range strings.SplitSeq(prefix, ".") {
+		if len(label) > maxKubeDNSLabelLen {
+			return false
+		}
+	}
+	return true
+}
+
+// validateDeploymentMenu checks columns, page_size bounds and positive confirm_timeout for deployment_menu.
 func validateDeploymentMenu(m *DeploymentMenuConfig) error {
 	if m == nil {
 		return nil
+	}
+	if m.Columns < minDeploymentMenuColumns || m.Columns > maxDeploymentMenuColumns {
+		return fmt.Errorf("deployment_menu.columns must be between %d and %d, got %d",
+			minDeploymentMenuColumns, maxDeploymentMenuColumns, m.Columns)
 	}
 	if m.PageSize < minDeploymentMenuPageSize || m.PageSize > maxDeploymentMenuPageSize {
 		return fmt.Errorf("deployment_menu.page_size must be between %d and %d, got %d",

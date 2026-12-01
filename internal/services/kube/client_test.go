@@ -33,7 +33,20 @@ func fixedClock() time.Time {
 	return time.Date(2026, time.October, 11, 9, 7, 0, 0, time.UTC)
 }
 
-func assertRestartDeploymentRequest(t *testing.T, r *http.Request) {
+type restartPatchBody struct {
+	Metadata struct {
+		Annotations map[string]string `json:"annotations"`
+	} `json:"metadata"`
+	Spec struct {
+		Template struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		} `json:"template"`
+	} `json:"spec"`
+}
+
+func decodeRestartPatch(t *testing.T, r *http.Request) restartPatchBody {
 	t.Helper()
 
 	if r.Method != http.MethodPatch {
@@ -50,34 +63,99 @@ func assertRestartDeploymentRequest(t *testing.T, r *http.Request) {
 	}
 
 	body, _ := io.ReadAll(r.Body)
-	var patch struct {
-		Spec struct {
-			Template struct {
-				Metadata struct {
-					Annotations map[string]string `json:"annotations"`
-				} `json:"metadata"`
-			} `json:"template"`
-		} `json:"spec"`
-	}
+	var patch restartPatchBody
 	if err := json.Unmarshal(body, &patch); err != nil {
 		t.Fatalf("invalid patch body: %v", err)
 	}
 	if got := patch.Spec.Template.Metadata.Annotations["kubectl.kubernetes.io/restartedAt"]; got != "2026-10-11T09:07:00Z" {
 		t.Errorf("restartedAt = %q, want 2026-10-11T09:07:00Z (body %s)", got, body)
 	}
+	return patch
+}
+
+type restartDeploymentCase struct {
+	name             string
+	originAnnotation string
+	origin           string
+	statusCode       int
+	wantMetaAnn      map[string]string
+	wantErr          bool
 }
 
 func TestRestartDeployment(t *testing.T) {
+	tests := []restartDeploymentCase{
+		{
+			name:             "one PATCH carries both annotations with the same timestamp",
+			originAnnotation: "automation-hub.devidence.dev/restart-origin",
+			origin:           "Telegram /restart by @px1",
+			statusCode:       http.StatusOK,
+			wantMetaAnn: map[string]string{
+				"automation-hub.devidence.dev/restart-origin": "2026-10-11T09:07:00Z Telegram /restart by @px1",
+			},
+		},
+		{
+			name:             "custom annotation key writes only under that key",
+			originAnnotation: "ops.example.com/origin",
+			origin:           "Telegram /restart_runner",
+			statusCode:       http.StatusOK,
+			wantMetaAnn: map[string]string{
+				"ops.example.com/origin": "2026-10-11T09:07:00Z Telegram /restart_runner",
+			},
+		},
+		{
+			name:             "empty origin writes only restartedAt",
+			originAnnotation: "automation-hub.devidence.dev/restart-origin",
+			origin:           "",
+			statusCode:       http.StatusOK,
+			wantMetaAnn:      nil,
+		},
+		{
+			name:             "empty annotation key writes only restartedAt",
+			originAnnotation: "",
+			origin:           "Telegram /restart",
+			statusCode:       http.StatusOK,
+			wantMetaAnn:      nil,
+		},
+		{
+			name:             "403 forbidden returns an error",
+			originAnnotation: "automation-hub.devidence.dev/restart-origin",
+			origin:           "Telegram /restart by @px1",
+			statusCode:       http.StatusForbidden,
+			wantMetaAnn: map[string]string{
+				"automation-hub.devidence.dev/restart-origin": "2026-10-11T09:07:00Z Telegram /restart by @px1",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runRestartDeploymentCase(t, tt)
+		})
+	}
+}
+
+func runRestartDeploymentCase(t *testing.T, tt restartDeploymentCase) {
+	t.Helper()
+	var requests int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assertRestartDeploymentRequest(t, r)
-		w.WriteHeader(http.StatusOK)
+		atomic.AddInt32(&requests, 1)
+		patch := decodeRestartPatch(t, r)
+		if !reflect.DeepEqual(patch.Metadata.Annotations, tt.wantMetaAnn) {
+			t.Errorf("metadata.annotations = %v, want %v", patch.Metadata.Annotations, tt.wantMetaAnn)
+		}
+		w.WriteHeader(tt.statusCode)
 	}))
 	defer server.Close()
 
 	client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
 	client.now = fixedClock
-	if err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner"); err != nil {
-		t.Fatalf("RestartDeployment() error = %v", err)
+	err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner", tt.originAnnotation, tt.origin)
+	if (err != nil) != tt.wantErr {
+		t.Fatalf("RestartDeployment() error = %v, wantErr %v", err, tt.wantErr)
+	}
+	if requests != 1 {
+		t.Errorf("PATCH requests = %d, want 1", requests)
 	}
 }
 
@@ -93,14 +171,14 @@ func TestRestartDeploymentErrorStatus(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assertRestartDeploymentRequest(t, r)
+				decodeRestartPatch(t, r)
 				w.WriteHeader(tt.statusCode)
 			}))
 			defer server.Close()
 
 			client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
 			client.now = fixedClock
-			if err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner"); err == nil {
+			if err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner", "", ""); err == nil {
 				t.Fatal("RestartDeployment() error = nil, want error")
 			}
 		})
@@ -109,7 +187,7 @@ func TestRestartDeploymentErrorStatus(t *testing.T) {
 
 func TestRestartDeploymentNetworkError(t *testing.T) {
 	client := NewClientWithBaseURL("token", "https://example.test", &http.Client{Transport: failingRoundTripper{}}, zap.NewNop())
-	err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner")
+	err := client.RestartDeployment(context.Background(), "infrastructure", "github-runner", "", "")
 	if err == nil || !strings.Contains(err.Error(), "network unavailable") {
 		t.Fatalf("RestartDeployment() error = %v", err)
 	}
@@ -529,7 +607,12 @@ func TestListDeployments(t *testing.T) {
 					ReadyReplicas:      2,
 					AvailableReplicas:  2,
 					Revision:           "12",
+					Annotations:        map[string]string{"deployment.kubernetes.io/revision": "12"},
 					Images:             []string{"ghcr.io/example/automation-hub:v1.2.3", "ghcr.io/example/proxy@sha256:abc123"},
+					Containers: []Container{
+						{Name: "hub", Image: "ghcr.io/example/automation-hub:v1.2.3"},
+						{Name: "sidecar", Image: "ghcr.io/example/proxy@sha256:abc123"},
+					},
 					Conditions: []DeploymentCondition{
 						{Type: "Available", Status: "True", Reason: "MinimumReplicasAvailable", Message: "Deployment has minimum availability."},
 						{Type: "Progressing", Status: "True", Reason: "NewReplicaSetAvailable", Message: "ReplicaSet has successfully progressed."},
@@ -547,6 +630,9 @@ func TestListDeployments(t *testing.T) {
 					AvailableReplicas:  0,
 					Revision:           "",
 					Images:             []string{"ghcr.io/example/runner:latest"},
+					Containers: []Container{
+						{Name: "runner", Image: "ghcr.io/example/runner:latest"},
+					},
 					Conditions: []DeploymentCondition{
 						{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded", Message: "ReplicaSet timed out."},
 					},

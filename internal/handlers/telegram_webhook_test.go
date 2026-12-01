@@ -37,14 +37,20 @@ type fakeRestarter struct {
 	rolloutCalls int32
 	rolloutErr   error
 
-	// mu guards the wait settings, which the readiness goroutine records.
-	mu           sync.Mutex
-	pollInterval time.Duration
-	timeout      time.Duration // time left on the wait's context when it started
+	// mu guards the wait settings and origin fields, which may be accessed concurrently.
+	mu               sync.Mutex
+	originAnnotation string
+	origin           string
+	pollInterval     time.Duration
+	timeout          time.Duration // time left on the wait's context when it started
 }
 
-func (f *fakeRestarter) RestartDeployment(_ context.Context, namespace, deployment string) error {
+func (f *fakeRestarter) RestartDeployment(_ context.Context, namespace, deployment, originAnnotation, origin string) error {
 	f.calls++
+	f.mu.Lock()
+	f.originAnnotation = originAnnotation
+	f.origin = origin
+	f.mu.Unlock()
 	return f.err
 }
 

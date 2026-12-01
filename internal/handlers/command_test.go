@@ -21,7 +21,9 @@ type blockingRestarter struct {
 	release chan struct{}
 }
 
-func (b *blockingRestarter) RestartDeployment(context.Context, string, string) error { return nil }
+func (b *blockingRestarter) RestartDeployment(context.Context, string, string, string, string) error {
+	return nil
+}
 
 func (b *blockingRestarter) WaitForRollout(ctx context.Context, _, _ string, _ time.Duration) error {
 	select {
@@ -132,7 +134,7 @@ func TestWorkflowCommandRun(t *testing.T) {
 			messenger := &fakeMessenger{}
 			specs := NewCommandSpecs(BotHandlerDeps{GitHubClient: dispatcher, TelegramClient: messenger, Workflows: []config.WorkflowCommandConfig{workflow}, GitHubWebURL: tt.webURL, Logger: zap.NewNop()})
 
-			specs[0].Run(context.Background(), "123")
+			specs[0].Run(context.Background(), "123", "")
 
 			if got := messenger.snapshot(); len(got) != 1 || got[0] != tt.want {
 				t.Errorf("messages = %#v, want %q", got, tt.want)
@@ -154,7 +156,7 @@ func TestJobCommandRun(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			creator, messenger := &fakeJobCreator{err: tt.createErr}, &fakeMessenger{}
-			NewCommandSpecs(BotHandlerDeps{JobClient: creator, TelegramClient: messenger, Jobs: []config.JobCommandConfig{job}, Logger: zap.NewNop()})[0].Run(context.Background(), "123")
+			NewCommandSpecs(BotHandlerDeps{JobClient: creator, TelegramClient: messenger, Jobs: []config.JobCommandConfig{job}, Logger: zap.NewNop()})[0].Run(context.Background(), "123", "")
 			if got := messenger.snapshot(); len(got) != 1 || got[0] != tt.want {
 				t.Errorf("messages = %#v, want %q", got, tt.want)
 			}
@@ -194,7 +196,7 @@ func TestRestartCommand(t *testing.T) {
 			messenger := &fakeMessenger{}
 			specs := NewCommandSpecs(BotHandlerDeps{KubeClient: restarter, TelegramClient: messenger, Restarts: []config.RestartCommandConfig{restart}, RestartReady: tt.ready, Logger: zap.NewNop()})
 
-			specs[0].Run(context.Background(), "123")
+			specs[0].Run(context.Background(), "123", "")
 
 			got := waitForMessageCount(t, messenger, len(tt.wantMessages), time.Second)
 			for i, want := range tt.wantMessages {
@@ -216,7 +218,7 @@ func TestRestartCommandPassesReadySettings(t *testing.T) {
 	restarter, messenger := &fakeRestarter{}, &fakeMessenger{}
 	deps := BotHandlerDeps{KubeClient: restarter, TelegramClient: messenger, Restarts: []config.RestartCommandConfig{restart}, RestartReady: config.RestartReadyConfig{Timeout: time.Minute, PollInterval: 2 * time.Second}, Logger: zap.NewNop()}
 
-	NewCommandSpecs(deps)[0].Run(context.Background(), "123")
+	NewCommandSpecs(deps)[0].Run(context.Background(), "123", "")
 	waitForMessageCount(t, messenger, 2, time.Second)
 
 	poll, timeout := restarter.waitSettings()
@@ -238,8 +240,8 @@ func TestRestartRunDoesNotWaitForRollout(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		specs[0].Run(context.Background(), "123")
-		specs[0].Run(context.Background(), "123")
+		specs[0].Run(context.Background(), "123", "")
+		specs[0].Run(context.Background(), "123", "")
 		close(done)
 	}()
 	select {
@@ -383,5 +385,103 @@ func TestNewCommandSpecsWorkflowsOnlyLeavesKubeNil(t *testing.T) {
 	}
 	if d := deps.withDefaults(); d.KubeClient != nil || d.JobClient != nil {
 		t.Errorf("KubeClient = %v, JobClient = %v, want nil interfaces", d.KubeClient, d.JobClient)
+	}
+}
+
+type restartCoveredCase struct {
+	name             string
+	watched          []string
+	from             string
+	wantHTML         []string
+	wantPlainContain []string
+	wantRollouts     int32
+	wantOrigin       string
+}
+
+func TestRestartCommandCovered(t *testing.T) {
+	const originAnnotation = "automation-hub.devidence.dev/restart-origin"
+	restart := config.RestartCommandConfig{
+		Command:        "restart_runner",
+		Namespace:      "infrastructure",
+		Deployment:     "github-runner",
+		AllowedChatIDs: []string{"123"},
+	}
+
+	tests := []restartCoveredCase{
+		{
+			name:         "covered sends one HTML restart.requested and starts no wait",
+			watched:      []string{"infrastructure"},
+			from:         "@px1",
+			wantHTML:     []string{"🔄 Restart requested · <code>infrastructure/github-runner</code>"},
+			wantRollouts: 0,
+			wantOrigin:   "Telegram /restart_runner by @px1",
+		},
+		{
+			name:             "not covered sends bot.restart_triggered and waits for rollout",
+			watched:          []string{"internal-apps"},
+			from:             "@px1",
+			wantPlainContain: []string{"restart triggered", "up and running again"},
+			wantRollouts:     1,
+			wantOrigin:       "Telegram /restart_runner by @px1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runRestartCoveredCase(t, restart, originAnnotation, tt)
+		})
+	}
+}
+
+func runRestartCoveredCase(t *testing.T, restart config.RestartCommandConfig, originAnnotation string, tt restartCoveredCase) {
+	t.Helper()
+	restarter := &fakeRestarter{}
+	client := &fakeHTMLTelegramClient{}
+	specs := NewCommandSpecs(BotHandlerDeps{
+		KubeClient:        restarter,
+		TelegramClient:    client,
+		Restarts:          []config.RestartCommandConfig{restart},
+		WatchedNamespaces: tt.watched,
+		OriginAnnotation:  originAnnotation,
+		RestartReady:      config.RestartReadyConfig{Timeout: time.Minute, PollInterval: time.Second},
+		Logger:            zap.NewNop(),
+	})
+
+	specs[0].Run(context.Background(), "123", tt.from)
+
+	assertRestartCoveredResult(t, restarter, client, originAnnotation, tt)
+}
+
+func assertRestartCoveredResult(t *testing.T, restarter *fakeRestarter, client *fakeHTMLTelegramClient, originAnnotation string, tt restartCoveredCase) {
+	t.Helper()
+	if len(tt.wantPlainContain) > 0 {
+		got := waitForMessageCount(t, &client.fakeMessenger, len(tt.wantPlainContain), time.Second)
+		for i, want := range tt.wantPlainContain {
+			if !strings.Contains(got[i], want) {
+				t.Errorf("plain message[%d] = %q, want substring %q", i, got[i], want)
+			}
+		}
+	} else if got := client.snapshot(); len(got) != 0 {
+		t.Errorf("plain messages = %#v, want none", got)
+	}
+	client.mu.Lock()
+	gotHTML := append([]string(nil), client.htmlMessages...)
+	client.mu.Unlock()
+	if len(gotHTML) != len(tt.wantHTML) {
+		t.Fatalf("HTML messages = %#v, want %#v", gotHTML, tt.wantHTML)
+	}
+	for i, want := range tt.wantHTML {
+		if gotHTML[i] != want {
+			t.Errorf("HTML message[%d] = %q, want %q", i, gotHTML[i], want)
+		}
+	}
+	if calls := atomic.LoadInt32(&restarter.rolloutCalls); calls != tt.wantRollouts {
+		t.Errorf("rollout waits = %d, want %d", calls, tt.wantRollouts)
+	}
+	restarter.mu.Lock()
+	gotAnn, gotOrig := restarter.originAnnotation, restarter.origin
+	restarter.mu.Unlock()
+	if gotAnn != originAnnotation || gotOrig != tt.wantOrigin {
+		t.Errorf("origin = (%q, %q), want (%q, %q)", gotAnn, gotOrig, originAnnotation, tt.wantOrigin)
 	}
 }

@@ -44,11 +44,28 @@ type Reducer[T any] interface {
 	Sweep(now time.Time) []Message
 }
 
+// OptionalLine names a template placeholder populated by rendering Key with the escaped
+// value of Var from Message.Vars, or left empty when Var is empty.
+type OptionalLine struct {
+	Placeholder string
+	Key         string
+	Var         string
+}
+
+// Item is a catalog fragment rendered with its own escaped placeholder values.
+type Item struct {
+	Key  string
+	Vars map[string]string
+}
+
 // Message is a catalog message key and its unescaped template values.
 // Reducers produce Messages without rendering or sending them.
 type Message struct {
-	Key  string
-	Vars map[string]string
+	Key    string
+	Vars   map[string]string
+	Images []Item
+	Causes []Item
+	Lines  []OptionalLine
 }
 
 // Notifier delivers a Message produced by a Reducer.

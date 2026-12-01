@@ -184,11 +184,12 @@ jobs:
 
 ### 🚦 Deployment rollout watch and restart menu
 
-`deployment_watch` posts started, completed, failed or timed-out messages for Deployment rollouts in `kubernetes.allowed_namespaces`. `deployment_menu` adds a command (`restart` here) that lists those Deployments as buttons, asks for confirmation and restarts the one chosen. Both are off when omitted. Either one needs `kubernetes.allowed_namespaces` (a non-empty list), and the menu also needs `workflow_bot.bot_token`. Example:
+`deployment_watch` posts started, completed, failed or timed-out messages for Deployment rollouts in `kubernetes.allowed_namespaces`. `deployment_menu` adds a command (`restart` here) that first shows a namespace picker (one button per allowlisted namespace that has Deployments, labelled `<namespace> (<count>)`, laid out in `columns` per row and paginated by `page_size`), then lists that namespace's Deployments by bare name, asks for confirmation, and restarts the chosen one. Both are off when omitted. Either one needs `kubernetes.allowed_namespaces` (a non-empty list), and the menu also needs `workflow_bot.bot_token`. Example:
 
 ```yaml
 kubernetes:
   allowed_namespaces: ["internal-apps", "infrastructure"]
+  restart_origin_annotation: "automation-hub.devidence.dev/restart-origin"  # optional; Deployment annotation written on bot restarts
 deployment_watch:
   telegram_chat_id: "123456789"
   debounce: "10s"                  # optional; a rollout that completes sooner posts only completed
@@ -199,13 +200,20 @@ deployment_menu:
   command: "restart"               # must be unique among all bot commands
   description: "Restart a Deployment"
   allowed_chat_ids: ["123456789"]
-  page_size: 8                     # optional; 1 to 10
+  columns: 2                       # optional; buttons per row, 1 to 3 (default 2)
+  page_size: 20                    # optional; buttons per page, 1 to 40 (default 20)
   confirm_timeout: "2m"            # optional; the Yes/No prompt expires after this
 ```
 
+**Covered restarts, acknowledgement and watcher messages:**
+- When a bot restart (either `/restart` or a fixed `restarts:` command) targets a namespace covered by `deployment_watch` (`deployment_watch` configured and the namespace in `kubernetes.allowed_namespaces`), the bot sends only the acknowledgement (`restart.requested`, `🔄 Restart requested · <code>namespace/deployment</code>` — editing the confirmation message for the menu, or replying in HTML for fixed commands) and starts no readiness wait. The watcher sends the one result message (`watch.completed`, `watch.failed` or `watch.timed_out`). Outside coverage, the bot keeps its own `bot.restart_triggered` / `bot.restart_ready` / `bot.restart_timeout` / `bot.restart_failed` flow.
+- Every bot restart writes `kubectl.kubernetes.io/restartedAt` and `kubernetes.restart_origin_annotation` in the same PATCH. The watcher shows the origin line (`👤 Telegram /<command> by <user>`) only when the annotation timestamp matches the pod template's `restartedAt`, and adds a duration line (`⏱️ ready in <duration>` or `⏱️ failed after <duration>`) on completed and failed messages when the rollout start was observed (omitted for rollouts already in flight at startup).
+- Each container image is matched by container name against the pre-rollout baseline and shown as `old → new` when its tag changed (plain tag otherwise; containers only in the baseline are omitted). Below the image line, watcher messages show one cause line per detected cause: `🔁 Restart`, `📈 Scaled <from> → <to>`, or `🧩 Pod template changed` when the generation moved without another detected cause.
+- **Non-goals:** ConfigMap-only (or Secret-only) changes do not bump the Deployment generation and send no message; there is no field-by-field diff of env, resources or other template fields (and init containers are not compared); a Helm chart that updates a pod-template checksum annotation bumps the generation and shows `🧩 Pod template changed`.
+
 RBAC (homelab repo, user step): one ClusterRole `automation-hub-deployment-watch` with `apps` `deployments` verbs `get`, `list`, `watch` and `patch`, bound to ServiceAccount `automation-hub` in `internal-apps`. No `pods` or `replicasets` rule is needed. Namespaces are limited by `kubernetes.allowed_namespaces` in the hub, so no per-namespace RoleBinding is needed.
 
-Texts are the `watch.*` and `menu.*` keys of `internal/messages/default.yaml` (`watch.started`, `watch.completed`, `watch.failed`, `watch.timed_out`, `menu.title`, `menu.confirm`, `menu.cancelled`, `menu.empty`, `menu.expired`, `menu.unauthorized`, `menu.failed`, `menu.page`). Override them under `messages:` as for the bot texts. Watch texts use `{namespace}`, `{deployment}`, `{revision}` and `{images}` (`{timeout}` for timed out); `menu.confirm` uses `{namespace}` and `{deployment}`; `menu.page` uses `{page}` and `{total}`.
+Texts come from `internal/messages/default.yaml` under `watch.*`, `menu.*`, `restart.requested`, and `origin.*` (`watch.started`, `watch.completed`, `watch.failed`, `watch.timed_out`, `watch.origin_line`, `watch.duration_ready_line`, `watch.duration_failed_line`, `watch.image_tag`, `watch.image_change`, `watch.image_separator`, `watch.cause_restart`, `watch.cause_scaled`, `watch.cause_template`, `menu.title`, `menu.deployments`, `menu.namespace_button`, `menu.confirm`, `menu.cancelled`, `menu.empty`, `menu.expired`, `menu.unauthorized`, `menu.failed`, `menu.page`, `menu.button_prev`, `menu.button_next`, `menu.button_yes`, `menu.button_cancel`, `menu.button_back`, `restart.requested`, `origin.command`, `origin.command_user`). Override them under `messages:` as for the bot texts, keeping their `{placeholders}`.
 
 ### ⚙️ Bot settings
 

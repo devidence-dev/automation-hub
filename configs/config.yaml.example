@@ -90,6 +90,7 @@ restarts:
 # does not widen the scope. The kubernetes.http keys are in the commented block at the top.
 kubernetes:
   allowed_namespaces: ["internal-apps", "infrastructure"]
+  restart_origin_annotation: "automation-hub.devidence.dev/restart-origin"  # optional; Deployment annotation key written on bot restarts
 
 jobs:
   # Creates a one-off Kubernetes Job from a suspended CronJob template, like
@@ -115,14 +116,16 @@ deployment_watch:
   #   min: "1s"
   #   max: "1m"              # longest delay between watch reconnects
 
-# Optional: a Telegram command that lists the Deployments in the allowed namespaces as buttons,
-# asks for confirmation, then restarts the chosen one. Answered through the "workflow_bot" client.
+# Optional: a Telegram command that shows a namespace picker (counts in columns), then lists that
+# namespace's Deployments by bare name, asks for confirmation, and restarts the chosen one.
+# Answered through the "workflow_bot" client.
 deployment_menu:
   command: "restart"                                # must be unique among all bot commands
   description: "Restart a Deployment"
   allowed_chat_ids: ["{{TELEGRAM_ADMIN_CHAT_ID}}"]
-  # page_size: 8             # Deployments per page, 1 to 10
-  # confirm_timeout: "2m"    # the Yes/No prompt expires after this
+  columns: 2                                        # buttons per row, 1 to 3 (default 2)
+  page_size: 20                                     # buttons per page, 1 to 40 (default 20)
+  # confirm_timeout: "2m"                           # the Yes/No prompt expires after this
 
 # Enables the dependency report webhook, called by the Job's reporter container
 # (multipart: exit_code, pod, log_tail, report; header X-Report-Token). The report
@@ -193,9 +196,10 @@ dependency_report:
 # Bot texts (the defaults are under "bot:" in internal/messages/default.yaml), for example:
 # bot:
 #   unknown_command: "❔ Comando no existe."
-# The deployment watch and restart menu texts are under "watch:" and "menu:" in the same file. Keep their placeholders.
+# The deployment watch, restart menu, acknowledgement and origin texts are under "watch:", "menu:",
+# "restart:" and "origin:" in the same file. Keep their placeholders.
 # watch:
-#   completed: "✅ <b>Rollout completed</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+#   completed: "✅ <b>Rollout completed</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}{causes}{origin_line}{duration_line}"
 # menu:
 #   page: "Page {page} of {total}"
 

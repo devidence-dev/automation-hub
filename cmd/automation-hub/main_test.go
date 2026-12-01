@@ -522,10 +522,12 @@ func (m *captureHTMLMessenger) SendHTML(chatID, message string) error {
 }
 
 type deploymentWatchCase struct {
-	name        string
-	cfg         *config.Config
-	wantStarted bool
-	wantChatID  string
+	name            string
+	cfg             *config.Config
+	events          []kube.WatchEvent[kube.Deployment]
+	wantStarted     bool
+	wantChatID      string
+	wantTextContain string
 }
 
 func TestSetupDeploymentWatch(t *testing.T) {
@@ -582,11 +584,32 @@ func TestSetupDeploymentWatch(t *testing.T) {
 			},
 		},
 	}
+	customOriginEvents := []kube.WatchEvent[kube.Deployment]{
+		{
+			Type:            kube.WatchModified,
+			ResourceVersion: "103",
+			Object: kube.Deployment{
+				Namespace:          "internal-apps",
+				Name:               "automation-hub",
+				Generation:         8,
+				ObservedGeneration: 8,
+				Replicas:           1,
+				UpdatedReplicas:    1,
+				ReadyReplicas:      1,
+				AvailableReplicas:  1,
+				Revision:           "8",
+				RestartedAt:        "2026-12-01T10:00:00Z",
+				Annotations:        map[string]string{"ops.example.com/origin": "2026-12-01T10:00:00Z Telegram /restart by @px1"},
+				Images:             []string{"ghcr.io/example/hub:v1.0.0"},
+			},
+		},
+	}
 
 	tests := []deploymentWatchCase{
 		{
 			name:        "disabled when deployment_watch is absent",
 			cfg:         &config.Config{Catalog: cat},
+			events:      watchEvents,
 			wantStarted: false,
 		},
 		{
@@ -607,23 +630,48 @@ func TestSetupDeploymentWatch(t *testing.T) {
 					},
 				},
 			},
+			events:      watchEvents,
 			wantStarted: true,
 			wantChatID:  "987654321",
+		},
+		{
+			name: "passes custom restart_origin_annotation key to reducer",
+			cfg: &config.Config{
+				Catalog: cat,
+				Kubernetes: config.KubernetesConfig{
+					AllowedNamespaces:       []string{"internal-apps"},
+					RestartOriginAnnotation: "ops.example.com/origin",
+				},
+				DeploymentWatch: &config.DeploymentWatchConfig{
+					TelegramChatID: "987654321",
+					Debounce:       10 * time.Second,
+					RolloutTimeout: 10 * time.Minute,
+					PollInterval:   time.Hour,
+					ReconnectBackoff: config.ReconnectBackoffConfig{
+						Min: time.Second,
+						Max: time.Minute,
+					},
+				},
+			},
+			events:          customOriginEvents,
+			wantStarted:     true,
+			wantChatID:      "987654321",
+			wantTextContain: "👤 Telegram /restart by @px1",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			runDeploymentWatchCase(t, tt, seedItems, watchEvents)
+			runDeploymentWatchCase(t, tt, seedItems)
 		})
 	}
 }
 
-func runDeploymentWatchCase(t *testing.T, tt deploymentWatchCase, seed []kube.Deployment, events []kube.WatchEvent[kube.Deployment]) {
+func runDeploymentWatchCase(t *testing.T, tt deploymentWatchCase, seed []kube.Deployment) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	client := &fakeDeploymentWatchClient{items: seed, events: events}
+	client := &fakeDeploymentWatchClient{items: seed, events: tt.events}
 	messenger := &captureHTMLMessenger{notify: make(chan struct{}, 1)}
 
 	done := startDeploymentWatch(ctx, tt.cfg, client, messenger, zap.NewNop())
@@ -646,7 +694,7 @@ func runDeploymentWatchCase(t *testing.T, tt deploymentWatchCase, seed []kube.De
 	awaitWatchStopped(t, done)
 
 	assertWatchKubeCalls(t, client)
-	assertWatchNotification(t, messenger, tt.wantChatID)
+	assertWatchNotification(t, messenger, tt.wantChatID, tt.wantTextContain)
 }
 
 func awaitWatchNotification(t *testing.T, messenger *captureHTMLMessenger) {
@@ -674,7 +722,7 @@ func assertWatchKubeCalls(t *testing.T, client *fakeDeploymentWatchClient) {
 	}
 }
 
-func assertWatchNotification(t *testing.T, messenger *captureHTMLMessenger, wantChatID string) {
+func assertWatchNotification(t *testing.T, messenger *captureHTMLMessenger, wantChatID, wantContain string) {
 	t.Helper()
 	messenger.mu.Lock()
 	defer messenger.mu.Unlock()
@@ -683,5 +731,8 @@ func assertWatchNotification(t *testing.T, messenger *captureHTMLMessenger, want
 	}
 	if !strings.Contains(messenger.texts[0], "internal-apps/automation-hub") {
 		t.Errorf("message = %q, want internal-apps/automation-hub", messenger.texts[0])
+	}
+	if wantContain != "" && !strings.Contains(messenger.texts[0], wantContain) {
+		t.Errorf("message = %q, want it to contain %q", messenger.texts[0], wantContain)
 	}
 }

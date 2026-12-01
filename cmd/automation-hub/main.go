@@ -101,11 +101,16 @@ func setupWorkflowBot(cfg *config.Config, adder scheduleAdder, logger *zap.Logge
 	workflowBotClient := newTelegramClient(cfg, cfg.WorkflowBot.BotToken, logger)
 
 	kubeClient := newKubeClient(cfg, logger)
+	var watchedNamespaces []string
+	if cfg.DeploymentWatch != nil {
+		watchedNamespaces = cfg.Kubernetes.AllowedNamespaces
+	}
 	deps := handlers.BotHandlerDeps{
 		GitHubClient:      newGitHubClient(cfg, logger),
 		KubeClient:        kubeClient,
 		DeploymentLister:  kubeClient,
 		TelegramClient:    workflowBotClient,
+		HTMLClient:        workflowBotClient,
 		InlineClient:      workflowBotClient,
 		JobClient:         kubeClient,
 		Workflows:         cfg.Workflows,
@@ -113,6 +118,8 @@ func setupWorkflowBot(cfg *config.Config, adder scheduleAdder, logger *zap.Logge
 		Jobs:              cfg.Jobs,
 		DeploymentMenu:    cfg.DeploymentMenu,
 		AllowedNamespaces: cfg.Kubernetes.AllowedNamespaces,
+		WatchedNamespaces: watchedNamespaces,
+		OriginAnnotation:  cfg.Kubernetes.RestartOriginAnnotation,
 		GitHubWebURL:      cfg.GitHub.WebURL,
 		RestartReady:      cfg.RestartReady,
 		Catalog:           cfg.Catalog,
@@ -150,8 +157,9 @@ func setupDeploymentWatch(
 		func(d kube.Deployment) string { return d.Namespace },
 	)
 	reducer := deploywatch.NewDeploymentReducer(deploywatch.DeploymentReducerConfig{
-		Debounce:       w.Debounce,
-		RolloutTimeout: w.RolloutTimeout,
+		Debounce:         w.Debounce,
+		RolloutTimeout:   w.RolloutTimeout,
+		OriginAnnotation: cfg.Kubernetes.RestartOriginAnnotation,
 	})
 	notifier := deploywatch.NewCatalogNotifier(cfg.Catalog, messenger, w.TelegramChatID, logger)
 	return deploywatch.NewWatcher(source, reducer, notifier, deploywatch.WatcherConfig{

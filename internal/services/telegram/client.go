@@ -90,7 +90,7 @@ func (c *Client) SendHTMLButtons(chatID, message string, buttons ...LinkButton) 
 	return c.sendText(chatID, message, tgbotapi.ModeHTML, buttons...)
 }
 
-// SendInlineKeyboard sends text with an inline keyboard of callback buttons.
+// SendInlineKeyboard sends HTML text with an inline keyboard of callback buttons.
 // Callback data longer than MaxCallbackDataBytes is rejected before any request is sent.
 func (c *Client) SendInlineKeyboard(chatID, text string, rows [][]CallbackButton) error {
 	if !c.ready() {
@@ -105,13 +105,14 @@ func (c *Client) SendInlineKeyboard(chatID, text string, rows [][]CallbackButton
 		return err
 	}
 	msg := tgbotapi.NewMessage(id, text)
+	msg.ParseMode = tgbotapi.ModeHTML
 	if len(markup.InlineKeyboard) > 0 {
 		msg.ReplyMarkup = markup
 	}
 	return c.send(chatID, msg)
 }
 
-// EditInlineKeyboard updates the text and inline keyboard of messageID in chatID.
+// EditInlineKeyboard updates the HTML text and inline keyboard of messageID in chatID.
 // Passing empty rows clears the keyboard. Callback data longer than MaxCallbackDataBytes
 // is rejected before any request is sent.
 func (c *Client) EditInlineKeyboard(chatID string, messageID int, text string, rows [][]CallbackButton) error {
@@ -127,6 +128,7 @@ func (c *Client) EditInlineKeyboard(chatID string, messageID int, text string, r
 		return err
 	}
 	edit := tgbotapi.NewEditMessageTextAndMarkup(id, messageID, text, markup)
+	edit.ParseMode = tgbotapi.ModeHTML
 	return c.send(chatID, edit)
 }
 

@@ -134,22 +134,66 @@ func newClient(token string, httpClient, watchClient *http.Client, baseURL strin
 // RestartDeployment triggers a rollout restart, the same effect as
 // `kubectl rollout restart deployment/<name> -n <namespace>`: it patches the
 // pod template with a restartedAt annotation, which the Deployment controller
-// treats as a template change and rolls new pods out to satisfy.
-func (c *Client) RestartDeployment(ctx context.Context, namespace, name string) error {
-	patch := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":%q}}}}}`,
-		c.now().UTC().Format(time.RFC3339))
+// treats as a template change and rolls new pods out to satisfy. When both
+// originAnnotation and origin are non-empty, the same PATCH also records
+// "<restartedAt> <origin>" on metadata.annotations[originAnnotation].
+func (c *Client) RestartDeployment(ctx context.Context, namespace, name, originAnnotation, origin string) error {
+	restartedAt := c.now().UTC().Format(time.RFC3339)
+	body, err := buildRestartPatch(restartedAt, originAnnotation, origin)
+	if err != nil {
+		return fmt.Errorf("encode restart patch: %w", err)
+	}
 
-	err := c.doJSON(ctx, apiCall{
+	err = c.doJSON(ctx, apiCall{
 		method:      http.MethodPatch,
 		endpoint:    resourceURL(c.baseURL, deploymentPath, namespace, name),
 		contentType: mediaTypeStrategicMergePatch,
-		body:        []byte(patch),
+		body:        body,
 		wantStatus:  http.StatusOK,
 	})
 	if err != nil {
 		return fmt.Errorf("restart deployment: %w", err)
 	}
 	return nil
+}
+
+type restartPatch struct {
+	Metadata *restartPatchMeta `json:"metadata,omitempty"`
+	Spec     restartPatchSpec  `json:"spec"`
+}
+
+type restartPatchMeta struct {
+	Annotations map[string]string `json:"annotations"`
+}
+
+type restartPatchSpec struct {
+	Template restartPatchTemplate `json:"template"`
+}
+
+type restartPatchTemplate struct {
+	Metadata restartPatchMeta `json:"metadata"`
+}
+
+func buildRestartPatch(restartedAt, originAnnotation, origin string) ([]byte, error) {
+	patch := restartPatch{
+		Spec: restartPatchSpec{
+			Template: restartPatchTemplate{
+				Metadata: restartPatchMeta{
+					Annotations: map[string]string{
+						restartedAtAnnotation: restartedAt,
+					},
+				},
+			},
+		},
+	}
+	if originAnnotation != "" && origin != "" {
+		patch.Metadata = &restartPatchMeta{
+			Annotations: map[string]string{
+				originAnnotation: restartedAt + " " + origin,
+			},
+		}
+	}
+	return json.Marshal(patch)
 }
 
 type deploymentStatus struct {

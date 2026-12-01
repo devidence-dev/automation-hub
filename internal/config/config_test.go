@@ -325,6 +325,12 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.DependencyReport == nil || len(cfg.DependencyReport.Forks) != 1 {
 		t.Errorf("dependency_report = %+v, want one fork", cfg.DependencyReport)
 	}
+	if cfg.Kubernetes.RestartOriginAnnotation != defaultRestartOriginAnnotation {
+		t.Errorf("kubernetes.restart_origin_annotation = %q, want %q", cfg.Kubernetes.RestartOriginAnnotation, defaultRestartOriginAnnotation)
+	}
+	if cfg.DeploymentMenu == nil || cfg.DeploymentMenu.Columns != DefaultDeploymentMenuColumns || cfg.DeploymentMenu.PageSize != DefaultDeploymentMenuPageSize {
+		t.Errorf("deployment_menu = %+v, want columns=%d page_size=%d", cfg.DeploymentMenu, DefaultDeploymentMenuColumns, DefaultDeploymentMenuPageSize)
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -549,16 +555,6 @@ deployment_menu:
 			wantErr: "deployment_watch.debounce",
 		},
 		{
-			name:    "page_size zero rejected",
-			yaml:    validMenu + "  page_size: 0\n",
-			wantErr: "deployment_menu.page_size",
-		},
-		{
-			name:    "page_size eleven rejected",
-			yaml:    validMenu + "  page_size: 11\n",
-			wantErr: "deployment_menu.page_size",
-		},
-		{
 			name:    "zero confirm_timeout rejected",
 			yaml:    validMenu + "  confirm_timeout: \"0s\"\n",
 			wantErr: "deployment_menu.confirm_timeout",
@@ -611,8 +607,11 @@ func assertDefaultsApplied(t *testing.T, content string) {
 	if m == nil {
 		t.Fatal("DeploymentMenu = nil")
 	}
-	if m.Command != "restart" || m.PageSize != 8 || m.ConfirmTimeout != 2*time.Minute {
-		t.Errorf("DeploymentMenu defaults = %+v, want restart/8/2m", m)
+	if m.Command != "restart" || m.Columns != 2 || m.PageSize != 20 || m.ConfirmTimeout != 2*time.Minute {
+		t.Errorf("DeploymentMenu defaults = %+v, want restart/2/20/2m", m)
+	}
+	if cfg.Kubernetes.RestartOriginAnnotation != defaultRestartOriginAnnotation {
+		t.Errorf("RestartOriginAnnotation = %q, want %q", cfg.Kubernetes.RestartOriginAnnotation, defaultRestartOriginAnnotation)
 	}
 }
 
@@ -706,4 +705,145 @@ deployment_menu:
 			t.Errorf("Load() error = %v, want it to name deployment_menu.command", err)
 		}
 	})
+}
+
+type menuLayoutCase struct {
+	name         string
+	extraYAML    string
+	wantColumns  int
+	wantPageSize int
+	wantErr      string
+}
+
+func TestDeploymentMenuLayoutConfig(t *testing.T) {
+	const base = serverOnly + "kubernetes:\n  allowed_namespaces: [\"internal-apps\"]\ndeployment_menu:\n  allowed_chat_ids: [\"123\"]\n"
+
+	tests := []menuLayoutCase{
+		{name: "defaults columns 2 and page_size 20", wantColumns: 2, wantPageSize: 20},
+		{name: "columns 1 accepted", extraYAML: "  columns: 1\n", wantColumns: 1, wantPageSize: 20},
+		{name: "columns 3 accepted", extraYAML: "  columns: 3\n", wantColumns: 3, wantPageSize: 20},
+		{name: "columns 0 rejected", extraYAML: "  columns: 0\n", wantErr: "deployment_menu.columns"},
+		{name: "columns 4 rejected", extraYAML: "  columns: 4\n", wantErr: "deployment_menu.columns"},
+		{name: "page_size 1 accepted", extraYAML: "  page_size: 1\n", wantColumns: 2, wantPageSize: 1},
+		{name: "page_size 40 accepted", extraYAML: "  page_size: 40\n", wantColumns: 2, wantPageSize: 40},
+		{name: "page_size 0 rejected", extraYAML: "  page_size: 0\n", wantErr: "deployment_menu.page_size"},
+		{name: "page_size 41 rejected", extraYAML: "  page_size: 41\n", wantErr: "deployment_menu.page_size"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertMenuLayoutCase(t, base+tt.extraYAML, tt)
+		})
+	}
+}
+
+func assertMenuLayoutCase(t *testing.T, content string, tt menuLayoutCase) {
+	t.Helper()
+	cfg, err := loadYAML(t, content)
+	if tt.wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			t.Fatalf("Load() error = %v, want it to name %s", err, tt.wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.DeploymentMenu.Columns != tt.wantColumns || cfg.DeploymentMenu.PageSize != tt.wantPageSize {
+		t.Errorf("DeploymentMenu layout = (columns=%d, page_size=%d), want (%d, %d)",
+			cfg.DeploymentMenu.Columns, cfg.DeploymentMenu.PageSize, tt.wantColumns, tt.wantPageSize)
+	}
+}
+
+type restartOriginAnnotationCase struct {
+	name    string
+	yaml    string
+	wantKey string
+	wantErr string
+}
+
+func TestRestartOriginAnnotationConfig(t *testing.T) {
+	longName := strings.Repeat("a", 64)
+	longLabel := strings.Repeat("a", 64)
+
+	tests := []restartOriginAnnotationCase{
+		{
+			name:    "default when omitted",
+			yaml:    serverOnly,
+			wantKey: "automation-hub.devidence.dev/restart-origin",
+		},
+		{
+			name:    "valid custom key with DNS prefix",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"ops.example.com/origin\"\n",
+			wantKey: "ops.example.com/origin",
+		},
+		{
+			name:    "valid key without prefix",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"restart-origin_1.0\"\n",
+			wantKey: "restart-origin_1.0",
+		},
+		{
+			name:    "empty key rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "uppercase prefix rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"Ops.Example.com/origin\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "multiple slashes rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"a/b/c\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "empty prefix before slash rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"/origin\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "empty name after slash rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"ops.example.com/\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "space in name rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"ops.example.com/bad name\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "name longer than 63 chars rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"ops.example.com/" + longName + "\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+		{
+			name:    "prefix DNS label longer than 63 chars rejected",
+			yaml:    serverOnly + "kubernetes:\n  restart_origin_annotation: \"" + longLabel + ".example.com/origin\"\n",
+			wantErr: "kubernetes.restart_origin_annotation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRestartOriginAnnotationCase(t, tt)
+		})
+	}
+}
+
+func assertRestartOriginAnnotationCase(t *testing.T, tt restartOriginAnnotationCase) {
+	t.Helper()
+	cfg, err := loadYAML(t, tt.yaml)
+	if tt.wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			t.Fatalf("Load() error = %v, want it to name %s", err, tt.wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.Kubernetes.RestartOriginAnnotation != tt.wantKey {
+		t.Errorf("RestartOriginAnnotation = %q, want %q", cfg.Kubernetes.RestartOriginAnnotation, tt.wantKey)
+	}
 }

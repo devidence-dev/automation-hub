@@ -27,7 +27,7 @@ func newWorkflowCommand(deps BotHandlerDeps, workflow config.WorkflowCommandConf
 }
 
 // Run dispatches the workflow and replies with its run link.
-func (w *workflowCommand) Run(ctx context.Context, chatID string) {
+func (w *workflowCommand) Run(ctx context.Context, chatID, _ string) {
 	runURL, err := w.dispatch(ctx)
 	if err != nil {
 		w.logger.Error("Failed to dispatch GitHub workflow", zap.Error(err), zap.String("command", w.name), zap.String("chat_id", chatID))

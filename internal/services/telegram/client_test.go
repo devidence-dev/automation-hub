@@ -986,3 +986,38 @@ func TestAnswerCallbackRetriesRateLimit(t *testing.T) {
 		t.Errorf("recorded sleeps = %v, want [1s]", rec.waits)
 	}
 }
+
+func TestEditInlineKeyboardHTML(t *testing.T) {
+	buttons := [][]CallbackButton{{{Text: "Cancel", Data: "c|"}}}
+	tests := []inlineKeyboardCase{
+		{
+			name: "SendInlineKeyboard sets parse_mode HTML",
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("123456789", "🔄 Select a namespace:", buttons)
+			},
+			wantMethod: "sendMessage",
+			checkForm:  checkInlineParseModeHTML,
+		},
+		{
+			name: "EditInlineKeyboard sets parse_mode HTML",
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("123456789", 42, "🔄 Restart requested · <code>infrastructure/it-tools</code>", nil)
+			},
+			wantMethod: "editMessageText",
+			checkForm:  checkInlineParseModeHTML,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runRecordedInlineKeyboardCase(t, tt)
+		})
+	}
+}
+
+func checkInlineParseModeHTML(t *testing.T, form url.Values) {
+	t.Helper()
+	if got := form.Get("parse_mode"); got != tgbotapi.ModeHTML {
+		t.Errorf("parse_mode = %q, want %q", got, tgbotapi.ModeHTML)
+	}
+}

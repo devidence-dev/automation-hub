@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 )
 
 const (
-	deploymentsPath    = "/apis/apps/v1/deployments"
-	revisionAnnotation = "deployment.kubernetes.io/revision"
+	deploymentsPath       = "/apis/apps/v1/deployments"
+	revisionAnnotation    = "deployment.kubernetes.io/revision"
+	restartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 )
 
 // DeploymentCondition is one status condition entry reported on a Deployment.
@@ -17,6 +19,12 @@ type DeploymentCondition struct {
 	Status  string `json:"status"`
 	Reason  string `json:"reason"`
 	Message string `json:"message"`
+}
+
+// Container is a pod template container summary with its name and image reference.
+type Container struct {
+	Name  string
+	Image string
 }
 
 // Deployment is the summary of an apps/v1 Deployment needed for rollout tracking and restart menus.
@@ -30,8 +38,11 @@ type Deployment struct {
 	UpdatedReplicas    int32
 	ReadyReplicas      int32
 	AvailableReplicas  int32
-	Revision           string // value of deployment.kubernetes.io/revision annotation, if set
+	Revision           string            // value of deployment.kubernetes.io/revision annotation, if set
+	Annotations        map[string]string // object metadata.annotations, if set
+	RestartedAt        string            // value of spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]
 	Images             []string
+	Containers         []Container
 	Conditions         []DeploymentCondition
 }
 
@@ -61,8 +72,12 @@ type rawDeployment struct {
 	Spec struct {
 		Replicas *int32 `json:"replicas"`
 		Template struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
 			Spec struct {
 				Containers []struct {
+					Name  string `json:"name"`
 					Image string `json:"image"`
 				} `json:"containers"`
 			} `json:"spec"`
@@ -83,9 +98,12 @@ func (r rawDeployment) summary() Deployment {
 		replicas = *r.Spec.Replicas
 	}
 	var images []string
-	if containers := r.Spec.Template.Spec.Containers; len(containers) > 0 {
-		images = make([]string, 0, len(containers))
-		for _, c := range containers {
+	var containers []Container
+	if rawContainers := r.Spec.Template.Spec.Containers; len(rawContainers) > 0 {
+		images = make([]string, 0, len(rawContainers))
+		containers = make([]Container, 0, len(rawContainers))
+		for _, c := range rawContainers {
+			containers = append(containers, Container{Name: c.Name, Image: c.Image})
 			if c.Image != "" {
 				images = append(images, c.Image)
 			}
@@ -102,7 +120,10 @@ func (r rawDeployment) summary() Deployment {
 		ReadyReplicas:      r.Status.ReadyReplicas,
 		AvailableReplicas:  r.Status.AvailableReplicas,
 		Revision:           r.Metadata.Annotations[revisionAnnotation],
+		Annotations:        maps.Clone(r.Metadata.Annotations),
+		RestartedAt:        r.Spec.Template.Metadata.Annotations[restartedAtAnnotation],
 		Images:             images,
+		Containers:         containers,
 		Conditions:         r.Status.Conditions,
 	}
 }

@@ -431,8 +431,8 @@ func TestWatcherSweepTicker(t *testing.T) {
 		if msg.Key != KeyWatchStarted {
 			t.Errorf("key = %q, want %q", msg.Key, KeyWatchStarted)
 		}
-		if msg.Vars["revision"] != "8" || msg.Vars["images"] != "v2.0.0" {
-			t.Errorf("vars = %v, want revision=8 images=v2.0.0", msg.Vars)
+		if msg.Vars["revision"] != "8" || joinCurrentTags(msg.Images) != "v2.0.0" {
+			t.Errorf("msg = (vars=%v, images=%+v), want revision=8 images=v2.0.0", msg.Vars, msg.Images)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for sweep started message")
@@ -464,4 +464,120 @@ type chanNotifier struct {
 func (c *chanNotifier) Notify(msg Message) error {
 	c.ch <- msg
 	return nil
+}
+
+func TestWatcherSweepDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	clock := &fakeClock{now: t0}
+	ticks := make(chan time.Time)
+	notifier := &recordingNotifier{}
+
+	var timedOutBeforeResume int
+	src := newBackoffSweepSource(clock, notifier, &timedOutBeforeResume, cancel)
+
+	reducer := NewDeploymentReducer(DeploymentReducerConfig{
+		Debounce:       10 * time.Second,
+		RolloutTimeout: 10 * time.Minute,
+	})
+	w := NewWatcher[kube.Deployment](src, reducer, notifier, WatcherConfig{
+		PollInterval: 15 * time.Second,
+		BackoffMin:   time.Second,
+		BackoffMax:   time.Minute,
+	}, zap.NewNop())
+	w.now = clock.Now
+	w.newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	w.sleep = func(sleepCtx context.Context, d time.Duration) error {
+		ts := clock.Advance(d)
+		return flushSweepTick(sleepCtx, ticks, ts)
+	}
+
+	w.Run(ctx)
+
+	if timedOutBeforeResume != 1 {
+		t.Errorf("timed_out messages before watch resumed = %d, want 1", timedOutBeforeResume)
+	}
+	assertSingleTimedOut(t, notifier.snapshot())
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return c.now
+}
+
+func flushSweepTick(ctx context.Context, ticks chan<- time.Time, ts time.Time) error {
+	for range 2 {
+		select {
+		case ticks <- ts:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func newBackoffSweepSource(
+	clock *fakeClock,
+	notifier *recordingNotifier,
+	timedOutBeforeResume *int,
+	cancel context.CancelFunc,
+) *blockingSource {
+	start := clock.Now()
+	inFlight := makeDeployment("internal-apps", "automation-hub", 8, 7, 2, 1, 1, 1, "8", []string{"ghcr.io/example/hub:v2.0.0"})
+	complete := makeDeployment("internal-apps", "automation-hub", 8, 8, 2, 2, 2, 2, "8", []string{"ghcr.io/example/hub:v2.0.0"})
+	var attempt int
+
+	return &blockingSource{
+		items: []kube.Deployment{stableDeployment("internal-apps", "automation-hub", 7)},
+		rv:    "10",
+		onWatch: func(_ context.Context, handle func(Event[kube.Deployment])) error {
+			attempt++
+			if attempt == 1 {
+				handle(Event[kube.Deployment]{Type: EventModified, ResourceVersion: "11", Object: inFlight})
+				return errors.New("watch connection dropped")
+			}
+			if clock.Now().Sub(start) < 15*time.Minute {
+				return errors.New("api server unreachable")
+			}
+			*timedOutBeforeResume = countMessagesByKey(notifier.snapshot(), KeyWatchTimedOut)
+			handle(Event[kube.Deployment]{Type: EventModified, ResourceVersion: "12", Object: complete})
+			cancel()
+			return context.Canceled
+		},
+	}
+}
+
+func countMessagesByKey(msgs []Message, key string) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Key == key {
+			n++
+		}
+	}
+	return n
+}
+
+func assertSingleTimedOut(t *testing.T, msgs []Message) {
+	t.Helper()
+	if got := countMessagesByKey(msgs, KeyWatchTimedOut); got != 1 {
+		t.Errorf("total timed_out messages = %d, want 1 (all: %+v)", got, msgs)
+	}
+	if got := countMessagesByKey(msgs, KeyWatchCompleted); got != 0 {
+		t.Errorf("completed messages after timeout = %d, want 0", got)
+	}
 }

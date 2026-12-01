@@ -220,17 +220,22 @@ func TestEmailRoutingSyncTexts(t *testing.T) {
 func TestWatchAndMenuTexts(t *testing.T) {
 	cat := mustLoad(t, nil)
 	watchVars := map[string]string{
-		"namespace":  "internal-apps",
-		"deployment": "automation-hub",
-		"revision":   "8",
-		"images":     "v1.2.3",
+		"namespace":     "internal-apps",
+		"deployment":    "automation-hub",
+		"revision":      "8",
+		"images":        "v1.2.3",
+		"causes":        "",
+		"origin_line":   "",
+		"duration_line": "",
 	}
 	timeoutVars := map[string]string{
-		"namespace":  "internal-apps",
-		"deployment": "automation-hub",
-		"revision":   "8",
-		"images":     "v1.2.3",
-		"timeout":    "10m0s",
+		"namespace":   "internal-apps",
+		"deployment":  "automation-hub",
+		"revision":    "8",
+		"images":      "v1.2.3",
+		"causes":      "",
+		"origin_line": "",
+		"timeout":     "10m0s",
 	}
 	tests := []struct {
 		key  string
@@ -241,7 +246,7 @@ func TestWatchAndMenuTexts(t *testing.T) {
 		{key: "watch.completed", vars: watchVars, want: "✅ <b>Rollout completed</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
 		{key: "watch.failed", vars: watchVars, want: "❌ <b>Rollout failed</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
 		{key: "watch.timed_out", vars: timeoutVars, want: "⏱️ <b>Rollout timed out</b> after 10m0s · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
-		{key: "menu.title", want: "🔄 Select a Deployment to restart:"},
+		{key: "menu.title", want: "🔄 Select a namespace:"},
 		{key: "menu.confirm", vars: map[string]string{"namespace": "infrastructure", "deployment": "github-runner"}, want: "⚠️ Restart infrastructure/github-runner?"},
 		{key: "menu.cancelled", want: "❎ Restart cancelled."},
 		{key: "menu.empty", want: "ℹ️ No Deployments found in the allowed namespaces."},
@@ -252,11 +257,16 @@ func TestWatchAndMenuTexts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.key, func(t *testing.T) {
-			got, err := cat.Render(tt.key, tt.vars)
-			if err != nil || got != tt.want {
-				t.Errorf("Render(%s) = %q, %v; want %q", tt.key, got, err, tt.want)
-			}
+			assertRender(t, cat, tt.key, tt.vars, tt.want)
 		})
+	}
+}
+
+func assertRender(t *testing.T, cat *Catalog, key string, vars map[string]string, want string) {
+	t.Helper()
+	got, err := cat.Render(key, vars)
+	if err != nil || got != want {
+		t.Errorf("Render(%s) = %q, %v; want %q", key, got, err, want)
 	}
 }
 
@@ -271,7 +281,7 @@ func TestCatalogRejectsUnknownPlaceholder(t *testing.T) {
 			name: "watch.completed with {pod}",
 			overrides: map[string]any{
 				"watch": map[string]any{
-					"completed": "✅ {namespace}/{deployment} rev {revision} {images} {pod}",
+					"completed": "✅ {namespace}/{deployment} rev {revision} {images}{causes}{origin_line}{duration_line} {pod}",
 				},
 			},
 			wantKey: "watch.completed",
@@ -290,10 +300,212 @@ func TestCatalogRejectsUnknownPlaceholder(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Load(tt.overrides)
-			if err == nil || !strings.Contains(err.Error(), tt.wantKey) || !strings.Contains(err.Error(), tt.wantPH) {
-				t.Errorf("Load() error = %v, want one naming %s and %s", err, tt.wantKey, tt.wantPH)
-			}
+			assertOverrideErr(t, tt.overrides, tt.wantKey, tt.wantPH)
 		})
 	}
+}
+
+func assertOverrideErr(t *testing.T, overrides map[string]any, wantKey, wantPH string) {
+	t.Helper()
+	_, err := Load(overrides)
+	if err == nil || !strings.Contains(err.Error(), wantKey) || !strings.Contains(err.Error(), wantPH) {
+		t.Errorf("Load() error = %v, want one naming %s and %s", err, wantKey, wantPH)
+	}
+}
+
+func TestMenuCatalogKeys(t *testing.T) {
+	cat := mustLoad(t, nil)
+	tests := []struct {
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{key: "menu.title", want: "🔄 Select a namespace:"},
+		{key: "menu.deployments", vars: map[string]string{"namespace": "internal-apps"}, want: "🔄 Select a Deployment in internal-apps:"},
+		{key: "menu.namespace_button", vars: map[string]string{"namespace": "internal-apps", "count": "3"}, want: "internal-apps (3)"},
+		{key: "menu.button_prev", want: "⬅️ Previous"},
+		{key: "menu.button_next", want: "Next ➡️"},
+		{key: "menu.button_yes", want: "✅ Yes"},
+		{key: "menu.button_cancel", want: "❌ Cancel"},
+		{key: "menu.button_back", want: "⬅️ Back"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			assertRender(t, cat, tt.key, tt.vars, tt.want)
+		})
+	}
+
+	t.Run("menu.deployments override with {pod} rejected", func(t *testing.T) {
+		assertOverrideErr(t, map[string]any{
+			"menu": map[string]any{"deployments": "{namespace} {pod}"},
+		}, "menu.deployments", "{pod}")
+	})
+
+	t.Run("menu.deployments render with {pod} rejected by Catalog.Render", func(t *testing.T) {
+		custom := &Catalog{texts: map[string]string{"menu.deployments": "🔄 {namespace} {pod}"}}
+		_, err := custom.Render("menu.deployments", map[string]string{"namespace": "internal-apps"})
+		if err == nil || !strings.Contains(err.Error(), "{pod}") {
+			t.Errorf("Render() error = %v, want one naming {pod}", err)
+		}
+	})
+}
+
+func TestWatchTemplatesWithLines(t *testing.T) {
+	cat := mustLoad(t, nil)
+	originLine, err := cat.Render("watch.origin_line", map[string]string{"origin": "Telegram /restart by @px1"})
+	if err != nil {
+		t.Fatalf("render origin_line: %v", err)
+	}
+	readyLine, err := cat.Render("watch.duration_ready_line", map[string]string{"duration": "12s"})
+	if err != nil {
+		t.Fatalf("render duration_ready_line: %v", err)
+	}
+	failedLine, err := cat.Render("watch.duration_failed_line", map[string]string{"duration": "3m0s"})
+	if err != nil {
+		t.Fatalf("render duration_failed_line: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{
+			name: "restart.requested renders code target",
+			key:  "restart.requested",
+			vars: map[string]string{"target": "infrastructure/github-runner"},
+			want: "🔄 Restart requested · <code>infrastructure/github-runner</code>",
+		},
+		{
+			name: "origin.command",
+			key:  "origin.command",
+			vars: map[string]string{"command": "restart_runner"},
+			want: "Telegram /restart_runner",
+		},
+		{
+			name: "origin.command_user",
+			key:  "origin.command_user",
+			vars: map[string]string{"command": "restart", "user": "@px1"},
+			want: "Telegram /restart by @px1",
+		},
+		{
+			name: "watch.started without lines",
+			key:  "watch.started",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": ""},
+			want: "🔄 <b>Rollout started</b> · <code>ns/app</code> (rev 8)\n🏷️ v1",
+		},
+		{
+			name: "watch.started with origin line",
+			key:  "watch.started",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": originLine},
+			want: "🔄 <b>Rollout started</b> · <code>ns/app</code> (rev 8)\n🏷️ v1\n👤 Telegram /restart by @px1",
+		},
+		{
+			name: "watch.completed without lines",
+			key:  "watch.completed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": "", "duration_line": ""},
+			want: "✅ <b>Rollout completed</b> · <code>ns/app</code> (rev 8)\n🏷️ v1",
+		},
+		{
+			name: "watch.completed with origin and duration lines",
+			key:  "watch.completed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": originLine, "duration_line": readyLine},
+			want: "✅ <b>Rollout completed</b> · <code>ns/app</code> (rev 8)\n🏷️ v1\n👤 Telegram /restart by @px1\n⏱️ ready in 12s",
+		},
+		{
+			name: "watch.failed without lines",
+			key:  "watch.failed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "5", "images": "v1", "causes": "", "origin_line": "", "duration_line": ""},
+			want: "❌ <b>Rollout failed</b> · <code>ns/app</code> (rev 5)\n🏷️ v1",
+		},
+		{
+			name: "watch.failed with origin and duration lines",
+			key:  "watch.failed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "5", "images": "v1", "causes": "", "origin_line": originLine, "duration_line": failedLine},
+			want: "❌ <b>Rollout failed</b> · <code>ns/app</code> (rev 5)\n🏷️ v1\n👤 Telegram /restart by @px1\n⏱️ failed after 3m0s",
+		},
+		{
+			name: "watch.timed_out without lines",
+			key:  "watch.timed_out",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": "", "timeout": "10m0s"},
+			want: "⏱️ <b>Rollout timed out</b> after 10m0s · <code>ns/app</code> (rev 8)\n🏷️ v1",
+		},
+		{
+			name: "watch.timed_out with origin line",
+			key:  "watch.timed_out",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "v1", "causes": "", "origin_line": originLine, "timeout": "10m0s"},
+			want: "⏱️ <b>Rollout timed out</b> after 10m0s · <code>ns/app</code> (rev 8)\n🏷️ v1\n👤 Telegram /restart by @px1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRender(t, cat, tt.key, tt.vars, tt.want)
+		})
+	}
+
+	t.Run("watch.started with {pod} rejected", func(t *testing.T) {
+		assertOverrideErr(t, map[string]any{
+			"watch": map[string]any{"started": "{namespace}/{deployment} {revision} {images}{causes}{origin_line} {pod}"},
+		}, "watch.started", "{pod}")
+	})
+}
+
+func TestWatchCauseKeys(t *testing.T) {
+	cat := mustLoad(t, nil)
+	restartCause, err := cat.Render("watch.cause_restart", nil)
+	if err != nil {
+		t.Fatalf("render cause_restart: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{name: "watch.image_tag", key: "watch.image_tag", vars: map[string]string{"tag": "1.3.0"}, want: "1.3.0"},
+		{name: "watch.image_change", key: "watch.image_change", vars: map[string]string{"old": "1.2.0", "new": "1.3.0"}, want: "1.2.0 → 1.3.0"},
+		{name: "watch.image_separator", key: "watch.image_separator", want: ", "},
+		{name: "watch.cause_restart", key: "watch.cause_restart", want: "\n🔁 Restart"},
+		{name: "watch.cause_scaled", key: "watch.cause_scaled", vars: map[string]string{"from": "2", "to": "3"}, want: "\n📈 Scaled 2 → 3"},
+		{name: "watch.cause_template", key: "watch.cause_template", want: "\n🧩 Pod template changed"},
+		{
+			name: "watch.started with causes",
+			key:  "watch.started",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "1.2.0 → 1.3.0", "causes": restartCause, "origin_line": ""},
+			want: "🔄 <b>Rollout started</b> · <code>ns/app</code> (rev 8)\n🏷️ 1.2.0 → 1.3.0\n🔁 Restart",
+		},
+		{
+			name: "watch.completed with causes",
+			key:  "watch.completed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "1.2.0 → 1.3.0", "causes": restartCause, "origin_line": "", "duration_line": ""},
+			want: "✅ <b>Rollout completed</b> · <code>ns/app</code> (rev 8)\n🏷️ 1.2.0 → 1.3.0\n🔁 Restart",
+		},
+		{
+			name: "watch.failed with causes",
+			key:  "watch.failed",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "1.2.0 → 1.3.0", "causes": restartCause, "origin_line": "", "duration_line": ""},
+			want: "❌ <b>Rollout failed</b> · <code>ns/app</code> (rev 8)\n🏷️ 1.2.0 → 1.3.0\n🔁 Restart",
+		},
+		{
+			name: "watch.timed_out with causes",
+			key:  "watch.timed_out",
+			vars: map[string]string{"namespace": "ns", "deployment": "app", "revision": "8", "images": "1.2.0 → 1.3.0", "causes": restartCause, "origin_line": "", "timeout": "10m0s"},
+			want: "⏱️ <b>Rollout timed out</b> after 10m0s · <code>ns/app</code> (rev 8)\n🏷️ 1.2.0 → 1.3.0\n🔁 Restart",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRender(t, cat, tt.key, tt.vars, tt.want)
+		})
+	}
+
+	t.Run("watch.cause_scaled with {pod} rejected", func(t *testing.T) {
+		assertOverrideErr(t, map[string]any{
+			"watch": map[string]any{"cause_scaled": "\n📈 Scaled {from} → {to} {pod}"},
+		}, "watch.cause_scaled", "{pod}")
+	})
 }

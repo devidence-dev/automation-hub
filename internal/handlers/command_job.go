@@ -24,7 +24,7 @@ func newJobCommand(deps BotHandlerDeps, job config.JobCommandConfig) *jobCommand
 }
 
 // Run creates the Job and replies with its name.
-func (j *jobCommand) Run(ctx context.Context, chatID string) {
+func (j *jobCommand) Run(ctx context.Context, chatID, _ string) {
 	jobName, err := j.create(ctx)
 	if err != nil {
 		j.logger.Error("Failed to create Kubernetes job", zap.Error(err), zap.String("command", j.name), zap.String("chat_id", chatID))

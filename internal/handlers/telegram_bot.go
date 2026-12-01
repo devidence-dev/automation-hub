@@ -25,7 +25,7 @@ type WorkflowDispatcher interface {
 
 // DeploymentRestarter restarts a Deployment and waits for its rollout.
 type DeploymentRestarter interface {
-	RestartDeployment(ctx context.Context, namespace, deployment string) error
+	RestartDeployment(ctx context.Context, namespace, deployment, originAnnotation, origin string) error
 	WaitForRollout(ctx context.Context, namespace, deployment string, pollInterval time.Duration) error
 }
 
@@ -51,6 +51,11 @@ type TelegramMessenger interface {
 	SendMessage(string, string) error
 }
 
+// HTMLMessenger sends an HTML-formatted message to a chat.
+type HTMLMessenger interface {
+	SendHTML(chatID, text string) error
+}
+
 // InlineMessenger sends and edits inline keyboards and answers callback queries.
 type InlineMessenger interface {
 	SendInlineKeyboard(chatID, text string, rows [][]telegram.CallbackButton) error
@@ -72,6 +77,7 @@ type BotHandlerDeps struct {
 	KubeClient        DeploymentRestarter
 	DeploymentLister  DeploymentLister
 	TelegramClient    TelegramMessenger
+	HTMLClient        HTMLMessenger
 	InlineClient      InlineMessenger
 	JobClient         JobCreator
 	Workflows         []config.WorkflowCommandConfig
@@ -79,6 +85,8 @@ type BotHandlerDeps struct {
 	Jobs              []config.JobCommandConfig
 	DeploymentMenu    *config.DeploymentMenuConfig
 	AllowedNamespaces []string
+	WatchedNamespaces []string
+	OriginAnnotation  string
 	GitHubWebURL      string
 	RestartReady      config.RestartReadyConfig
 	Catalog           *messages.Catalog
@@ -146,7 +154,7 @@ func (h *BotHandler) Handle(update tgbotapi.Update) {
 		h.reply(chatID, "bot.unauthorized", nil)
 		return
 	}
-	spec.Run(context.Background(), chatID)
+	spec.Run(context.Background(), chatID, telegramUserLabel(update.Message.From))
 }
 
 // handleCallback routes cb to the registered CallbackHandler matching its data prefix, or answers
@@ -178,4 +186,16 @@ func username(message *tgbotapi.Message) string {
 		return ""
 	}
 	return message.From.UserName
+}
+
+// telegramUserLabel formats a Telegram sender as @username, falling back to FirstName,
+// or empty when the sender is nil or has neither field.
+func telegramUserLabel(user *tgbotapi.User) string {
+	if user == nil {
+		return ""
+	}
+	if name := strings.TrimSpace(user.UserName); name != "" {
+		return "@" + name
+	}
+	return strings.TrimSpace(user.FirstName)
 }

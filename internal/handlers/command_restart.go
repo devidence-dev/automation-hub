@@ -27,10 +27,20 @@ func newRestartCommand(deps BotHandlerDeps, restart config.RestartCommandConfig)
 	}
 }
 
-// Run triggers the rollout restart. The readiness wait runs in the background, so the bot
-// handles the next update while the new pods start.
-func (r *restartCommand) Run(ctx context.Context, chatID string) {
-	r.runner.Start(ctx, chatID, r.restart.Namespace, r.restart.Deployment)
+// Run triggers the rollout restart. When the watcher covers the Deployment, it sends an HTML
+// acknowledgement; otherwise the readiness wait runs in the background so the bot handles the
+// next update while the new pods start.
+func (r *restartCommand) Run(ctx context.Context, chatID, from string) {
+	r.runner.Start(ctx, rolloutRequest{
+		chatID:    chatID,
+		command:   r.name,
+		from:      from,
+		namespace: r.restart.Namespace,
+		name:      r.restart.Deployment,
+		ack: func(text string) {
+			r.sendHTML(chatID, text)
+		},
+	})
 }
 
 // RunScheduled always fails: a restart has no schedule.
