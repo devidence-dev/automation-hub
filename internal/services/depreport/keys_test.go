@@ -20,11 +20,15 @@ func defaultCatalog(t *testing.T) *messages.Catalog {
 	return cat
 }
 
-// ownKeys returns the catalog keys this package shows. Bot, torrent and email routing sync keys belong to other packages.
+// ownKeys returns the catalog keys this package shows. Bot, torrent, email routing sync, watch and menu keys belong to other packages.
 func ownKeys(cat *messages.Catalog) []string {
 	var keys []string
 	for _, key := range cat.Keys() {
-		if !strings.HasPrefix(key, "bot.") && !strings.HasPrefix(key, "torrent.") && !strings.HasPrefix(key, "email_routing_sync.") {
+		if !strings.HasPrefix(key, "bot.") &&
+			!strings.HasPrefix(key, "torrent.") &&
+			!strings.HasPrefix(key, "email_routing_sync.") &&
+			!strings.HasPrefix(key, "watch.") &&
+			!strings.HasPrefix(key, "menu.") {
 			keys = append(keys, key)
 		}
 	}

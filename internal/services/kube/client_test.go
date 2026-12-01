@@ -9,6 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -433,5 +436,261 @@ func TestJobNameUsesInjectedClock(t *testing.T) {
 	}
 	if meta, _ := posted["metadata"].(map[string]any); meta["name"] != name {
 		t.Errorf("posted metadata = %v", posted["metadata"])
+	}
+}
+
+func TestListDeployments(t *testing.T) {
+	const listBody = `{
+	  "metadata": {"resourceVersion": "104233"},
+	  "items": [
+	    {
+	      "metadata": {
+	        "name": "automation-hub",
+	        "namespace": "internal-apps",
+	        "resourceVersion": "104200",
+	        "generation": 8,
+	        "annotations": {"deployment.kubernetes.io/revision": "12"}
+	      },
+	      "spec": {
+	        "replicas": 2,
+	        "template": {
+	          "spec": {
+	            "containers": [
+	              {"name": "hub", "image": "ghcr.io/example/automation-hub:v1.2.3"},
+	              {"name": "sidecar", "image": "ghcr.io/example/proxy@sha256:abc123"}
+	            ]
+	          }
+	        }
+	      },
+	      "status": {
+	        "observedGeneration": 8,
+	        "updatedReplicas": 2,
+	        "readyReplicas": 2,
+	        "availableReplicas": 2,
+	        "conditions": [
+	          {"type": "Available", "status": "True", "reason": "MinimumReplicasAvailable", "message": "Deployment has minimum availability."},
+	          {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable", "message": "ReplicaSet has successfully progressed."}
+	        ]
+	      }
+	    },
+	    {
+	      "metadata": {
+	        "name": "github-runner",
+	        "namespace": "infrastructure",
+	        "resourceVersion": "104210",
+	        "generation": 5
+	      },
+	      "spec": {
+	        "template": {
+	          "spec": {
+	            "containers": [{"name": "runner", "image": "ghcr.io/example/runner:latest"}]
+	          }
+	        }
+	      },
+	      "status": {
+	        "observedGeneration": 4,
+	        "updatedReplicas": 1,
+	        "readyReplicas": 0,
+	        "availableReplicas": 0,
+	        "conditions": [
+	          {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "ReplicaSet timed out."}
+	        ]
+	      }
+	    }
+	  ]
+	}`
+
+	tests := []struct {
+		name      string
+		status    int
+		body      string
+		maxBytes  int64
+		wantRV    string
+		wantItems []Deployment
+		wantErr   string
+	}{
+		{
+			name:   "decodes items, resourceVersion, conditions, revision annotation, and images",
+			status: http.StatusOK,
+			body:   listBody,
+			wantRV: "104233",
+			wantItems: []Deployment{
+				{
+					Name:               "automation-hub",
+					Namespace:          "internal-apps",
+					ResourceVersion:    "104200",
+					Generation:         8,
+					ObservedGeneration: 8,
+					Replicas:           2,
+					UpdatedReplicas:    2,
+					ReadyReplicas:      2,
+					AvailableReplicas:  2,
+					Revision:           "12",
+					Images:             []string{"ghcr.io/example/automation-hub:v1.2.3", "ghcr.io/example/proxy@sha256:abc123"},
+					Conditions: []DeploymentCondition{
+						{Type: "Available", Status: "True", Reason: "MinimumReplicasAvailable", Message: "Deployment has minimum availability."},
+						{Type: "Progressing", Status: "True", Reason: "NewReplicaSetAvailable", Message: "ReplicaSet has successfully progressed."},
+					},
+				},
+				{
+					Name:               "github-runner",
+					Namespace:          "infrastructure",
+					ResourceVersion:    "104210",
+					Generation:         5,
+					ObservedGeneration: 4,
+					Replicas:           1, // spec.replicas omitted defaults to 1
+					UpdatedReplicas:    1,
+					ReadyReplicas:      0,
+					AvailableReplicas:  0,
+					Revision:           "",
+					Images:             []string{"ghcr.io/example/runner:latest"},
+					Conditions: []DeploymentCondition{
+						{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded", Message: "ReplicaSet timed out."},
+					},
+				},
+			},
+		},
+		{
+			name:    "forbidden status returns error",
+			status:  http.StatusForbidden,
+			body:    `{"message":"deployments is forbidden"}`,
+			wantErr: "403",
+		},
+		{
+			name:     "truncated body fails decode",
+			status:   http.StatusOK,
+			body:     listBody,
+			maxBytes: 64,
+			wantErr:  "decode response",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("method = %s, want GET", r.Method)
+				}
+				if r.URL.Path != deploymentsPath {
+					t.Errorf("path = %s, want %s", r.URL.Path, deploymentsPath)
+				}
+				if r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+
+			client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
+			if tt.maxBytes > 0 {
+				client.maxBytes = tt.maxBytes
+			}
+			got, rv, err := client.ListDeployments(context.Background())
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("ListDeployments() error = %v, want substring %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ListDeployments() error = %v", err)
+			}
+			if rv != tt.wantRV {
+				t.Errorf("resourceVersion = %q, want %q", rv, tt.wantRV)
+			}
+			if !reflect.DeepEqual(got, tt.wantItems) {
+				t.Errorf("items =\n%+v\nwant\n%+v", got, tt.wantItems)
+			}
+			if !got[0].RolloutComplete() {
+				t.Errorf("got[0].RolloutComplete() = false, want true")
+			}
+			if got[1].RolloutComplete() {
+				t.Errorf("got[1].RolloutComplete() = true, want false")
+			}
+		})
+	}
+}
+
+func TestWatchClientHasNoOverallTimeout(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+
+	saDir := t.TempDir()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(filepath.Join(saDir, "token"), []byte("sa-token\n"), 0600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(saDir, "ca.crt"), caPEM, 0600); err != nil {
+		t.Fatalf("write ca.crt: %v", err)
+	}
+
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+
+	settings := httpx.Settings{
+		Timeout:             15 * time.Second,
+		DialTimeout:         10 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		KeepAlive:           30 * time.Second,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	client, err := newInClusterClient(saDir, zap.NewNop(), settings, httpx.DefaultMaxResponseBytes)
+	if err != nil {
+		t.Fatalf("newInClusterClient() error = %v", err)
+	}
+	if client.httpClient.Timeout != 15*time.Second {
+		t.Errorf("httpClient.Timeout = %v, want 15s", client.httpClient.Timeout)
+	}
+	if client.watchClient == nil {
+		t.Fatal("watchClient = nil")
+	}
+	if client.watchClient.Timeout != 0 {
+		t.Errorf("watchClient.Timeout = %v, want 0", client.watchClient.Timeout)
+	}
+	tr, ok := client.watchClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
+		t.Fatal("watchClient transport did not inherit service account CA")
+	}
+}
+
+func TestWatchOutlivesRequestTimeout(t *testing.T) {
+	const requestTimeout = 40 * time.Millisecond
+	const streamDelay = 120 * time.Millisecond
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("timeoutSeconds") {
+			t.Errorf("unexpected timeoutSeconds query parameter: %s", r.URL.RawQuery)
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("ResponseWriter does not support Flush")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"type":"ADDED","object":{"metadata":{"name":"app","namespace":"internal-apps","resourceVersion":"100","generation":1}}}`+"\n")
+		flusher.Flush()
+
+		time.Sleep(streamDelay)
+		_, _ = io.WriteString(w, `{"type":"MODIFIED","object":{"metadata":{"name":"app","namespace":"internal-apps","resourceVersion":"101","generation":2}}}`+"\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+
+	httpClient := server.Client()
+	httpClient.Timeout = requestTimeout
+	client := NewClientWithBaseURL("test-token", server.URL, httpClient, zap.NewNop())
+
+	var events []WatchEvent[Deployment]
+	if err := client.WatchDeployments(context.Background(), "99", func(ev WatchEvent[Deployment]) {
+		events = append(events, ev)
+	}); err != nil {
+		t.Fatalf("WatchDeployments() error = %v, want stream to outlive request timeout", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("received %d events, want 2: %+v", len(events), events)
+	}
+	if events[0].ResourceVersion != "100" || events[1].ResourceVersion != "101" {
+		t.Errorf("event resourceVersions = [%s, %s], want [100, 101]", events[0].ResourceVersion, events[1].ResourceVersion)
 	}
 }

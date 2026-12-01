@@ -65,8 +65,14 @@ func newClientWithBot(cfg Config, bot *tgbotapi.BotAPI, sleep func(time.Duration
 	}
 }
 
+// MaxCallbackDataBytes is Telegram's byte limit for inline button callback_data.
+const MaxCallbackDataBytes = 64
+
 // LinkButton is an inline button that opens URL.
 type LinkButton struct{ Text, URL string }
+
+// CallbackButton is an inline button that sends Data back to the bot as a callback query.
+type CallbackButton struct{ Text, Data string }
 
 // SendMessage sends a Markdown message.
 func (c *Client) SendMessage(chatID, message string) error {
@@ -82,6 +88,54 @@ func (c *Client) SendHTML(chatID, message string) error {
 // The caller must escape variable text.
 func (c *Client) SendHTMLButtons(chatID, message string, buttons ...LinkButton) error {
 	return c.sendText(chatID, message, tgbotapi.ModeHTML, buttons...)
+}
+
+// SendInlineKeyboard sends text with an inline keyboard of callback buttons.
+// Callback data longer than MaxCallbackDataBytes is rejected before any request is sent.
+func (c *Client) SendInlineKeyboard(chatID, text string, rows [][]CallbackButton) error {
+	if !c.ready() {
+		return nil
+	}
+	id, err := resolveChat(chatID)
+	if err != nil {
+		return err
+	}
+	markup, err := callbackMarkup(rows)
+	if err != nil {
+		return err
+	}
+	msg := tgbotapi.NewMessage(id, text)
+	if len(markup.InlineKeyboard) > 0 {
+		msg.ReplyMarkup = markup
+	}
+	return c.send(chatID, msg)
+}
+
+// EditInlineKeyboard updates the text and inline keyboard of messageID in chatID.
+// Passing empty rows clears the keyboard. Callback data longer than MaxCallbackDataBytes
+// is rejected before any request is sent.
+func (c *Client) EditInlineKeyboard(chatID string, messageID int, text string, rows [][]CallbackButton) error {
+	if !c.ready() {
+		return nil
+	}
+	id, err := resolveChat(chatID)
+	if err != nil {
+		return err
+	}
+	markup, err := callbackMarkup(rows)
+	if err != nil {
+		return err
+	}
+	edit := tgbotapi.NewEditMessageTextAndMarkup(id, messageID, text, markup)
+	return c.send(chatID, edit)
+}
+
+// AnswerCallback acknowledges a callback query so Telegram stops its loading indicator.
+func (c *Client) AnswerCallback(callbackID, text string) error {
+	if !c.ready() {
+		return nil
+	}
+	return c.send(callbackID, tgbotapi.NewCallback(callbackID, text))
 }
 
 // SendPhoto sends a URL as a photo with an HTML caption and, when given, a row of URL buttons.
@@ -145,6 +199,29 @@ func replyMarkup(buttons []LinkButton) any {
 	return tgbotapi.NewInlineKeyboardMarkup(row)
 }
 
+// callbackMarkup converts rows of CallbackButtons into a Telegram inline keyboard, rejecting
+// any button whose callback data exceeds MaxCallbackDataBytes.
+func callbackMarkup(rows [][]CallbackButton) (tgbotapi.InlineKeyboardMarkup, error) {
+	kbRows := make([][]tgbotapi.InlineKeyboardButton, 0, len(rows))
+	for _, row := range rows {
+		if len(row) == 0 {
+			continue
+		}
+		buttons := make([]tgbotapi.InlineKeyboardButton, 0, len(row))
+		for _, b := range row {
+			if len(b.Data) > MaxCallbackDataBytes {
+				return tgbotapi.InlineKeyboardMarkup{}, fmt.Errorf("callback data for %q exceeds %d bytes: got %d", b.Text, MaxCallbackDataBytes, len(b.Data))
+			}
+			buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData(b.Text, b.Data))
+		}
+		kbRows = append(kbRows, buttons)
+	}
+	if len(kbRows) == 0 {
+		return tgbotapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgbotapi.InlineKeyboardButton{}}, nil
+	}
+	return tgbotapi.NewInlineKeyboardMarkup(kbRows...), nil
+}
+
 // ready reports whether the client can send. A nil or uninitialized client sends nothing.
 func (c *Client) ready() bool {
 	return c != nil && c.retrier != nil
@@ -163,7 +240,7 @@ func resolveChat(chatID string) (int64, error) {
 // logs the outcome for chatID.
 func (c *Client) send(chatID string, chattable tgbotapi.Chattable) error {
 	retrier := c.retrier.withLogger(c.logger.With(zap.String("chatID", chatID)))
-	if _, err := retrier.Send(chattable); err != nil {
+	if _, err := retrier.Request(chattable); err != nil {
 		c.logger.Error("Failed to send Telegram message",
 			zap.String("chatID", chatID),
 			zap.Error(err))

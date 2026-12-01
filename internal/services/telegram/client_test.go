@@ -662,3 +662,270 @@ func TestButtonsReplyMarkup(t *testing.T) {
 		})
 	}
 }
+
+type callbackKeyboard struct {
+	InlineKeyboard [][]struct {
+		Text         string `json:"text"`
+		CallbackData string `json:"callback_data"`
+	} `json:"inline_keyboard"`
+}
+
+func TestInlineKeyboardEntryPoints(t *testing.T) {
+	twoButtons := [][]CallbackButton{
+		{
+			{Text: "Yes", Data: "y|1"},
+			{Text: "Cancel", Data: "n|1"},
+		},
+	}
+	maxDataButtons := [][]CallbackButton{
+		{{Text: "Max", Data: strings.Repeat("a", MaxCallbackDataBytes)}},
+	}
+	tooLongButtons := [][]CallbackButton{
+		{{Text: "TooLong", Data: strings.Repeat("a", MaxCallbackDataBytes+1)}},
+	}
+
+	tests := []struct {
+		name         string
+		useNilClient bool
+		uninitClient bool
+		call         func(*Client) error
+		wantMethod   string
+		wantErr      string
+		checkForm    func(*testing.T, url.Values)
+	}{
+		{
+			name: "SendInlineKeyboard sends callback buttons",
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("123456789", "Pick one", twoButtons)
+			},
+			wantMethod: "sendMessage",
+			checkForm: func(t *testing.T, form url.Values) {
+				if form.Get("chat_id") != "123456789" || form.Get("text") != "Pick one" {
+					t.Errorf("unexpected form: %v", form)
+				}
+				var kb callbackKeyboard
+				if err := json.Unmarshal([]byte(form.Get("reply_markup")), &kb); err != nil {
+					t.Fatalf("unmarshal reply_markup: %v", err)
+				}
+				if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
+					kb.InlineKeyboard[0][0].Text != "Yes" || kb.InlineKeyboard[0][0].CallbackData != "y|1" ||
+					kb.InlineKeyboard[0][1].Text != "Cancel" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
+					t.Errorf("keyboard = %+v", kb)
+				}
+			},
+		},
+		{
+			name: "SendInlineKeyboard accepts 64-byte callback data",
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("123456789", "Max", maxDataButtons)
+			},
+			wantMethod: "sendMessage",
+		},
+		{
+			name: "EditInlineKeyboard edits message 42 with two buttons",
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("123456789", 42, "Confirm?", twoButtons)
+			},
+			wantMethod: "editMessageText",
+			checkForm: func(t *testing.T, form url.Values) {
+				if form.Get("chat_id") != "123456789" || form.Get("message_id") != "42" || form.Get("text") != "Confirm?" {
+					t.Errorf("unexpected form: %v", form)
+				}
+				var kb callbackKeyboard
+				if err := json.Unmarshal([]byte(form.Get("reply_markup")), &kb); err != nil {
+					t.Fatalf("unmarshal reply_markup: %v", err)
+				}
+				if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
+					kb.InlineKeyboard[0][0].CallbackData != "y|1" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
+					t.Errorf("keyboard = %+v", kb)
+				}
+			},
+		},
+		{
+			name: "EditInlineKeyboard with empty rows clears keyboard",
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("123456789", 42, "Cancelled.", nil)
+			},
+			wantMethod: "editMessageText",
+			checkForm: func(t *testing.T, form url.Values) {
+				if got := form.Get("reply_markup"); got != `{"inline_keyboard":[]}` {
+					t.Errorf("reply_markup = %q, want empty inline_keyboard", got)
+				}
+			},
+		},
+		{
+			name: "AnswerCallback sends callback_query_id and text",
+			call: func(c *Client) error {
+				return c.AnswerCallback("cbq-99", "Done")
+			},
+			wantMethod: "answerCallbackQuery",
+			checkForm: func(t *testing.T, form url.Values) {
+				if form.Get("callback_query_id") != "cbq-99" || form.Get("text") != "Done" {
+					t.Errorf("unexpected form: %v", form)
+				}
+			},
+		},
+		{
+			name: "SendInlineKeyboard rejects non-numeric chat ID without request",
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("not-a-number", "Pick", twoButtons)
+			},
+			wantErr: "invalid chat ID",
+		},
+		{
+			name: "EditInlineKeyboard rejects non-numeric chat ID without request",
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("not-a-number", 42, "Edit", twoButtons)
+			},
+			wantErr: "invalid chat ID",
+		},
+		{
+			name: "SendInlineKeyboard rejects 65-byte callback data without request",
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("123456789", "Pick", tooLongButtons)
+			},
+			wantErr: "exceeds 64 bytes",
+		},
+		{
+			name: "EditInlineKeyboard rejects 65-byte callback data without request",
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("123456789", 42, "Edit", tooLongButtons)
+			},
+			wantErr: "exceeds 64 bytes",
+		},
+		{
+			name:         "nil client SendInlineKeyboard returns nil",
+			useNilClient: true,
+			call: func(c *Client) error {
+				return c.SendInlineKeyboard("123456789", "Pick", twoButtons)
+			},
+		},
+		{
+			name:         "nil client EditInlineKeyboard returns nil",
+			useNilClient: true,
+			call: func(c *Client) error {
+				return c.EditInlineKeyboard("123456789", 42, "Edit", twoButtons)
+			},
+		},
+		{
+			name:         "nil client AnswerCallback returns nil",
+			useNilClient: true,
+			call: func(c *Client) error {
+				return c.AnswerCallback("cbq-1", "ok")
+			},
+		},
+		{
+			name:         "uninitialized client returns nil without request",
+			uninitClient: true,
+			call: func(c *Client) error {
+				if err := c.SendInlineKeyboard("123456789", "Pick", twoButtons); err != nil {
+					return err
+				}
+				if err := c.EditInlineKeyboard("123456789", 42, "Edit", twoButtons); err != nil {
+					return err
+				}
+				return c.AnswerCallback("cbq-1", "ok")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.useNilClient {
+				var nilClient *Client
+				if err := tt.call(nilClient); err != nil {
+					t.Fatalf("nil client call returned %v, want nil", err)
+				}
+				return
+			}
+			if tt.uninitClient {
+				if err := tt.call(&Client{logger: zap.NewNop()}); err != nil {
+					t.Fatalf("uninitialized client call returned %v, want nil", err)
+				}
+				return
+			}
+
+			var nonGetMeCalls atomic.Int32
+			var gotForm url.Values
+			var gotMethod string
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/getMe") {
+					writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+					return
+				}
+				nonGetMeCalls.Add(1)
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+				gotMethod = parts[len(parts)-1]
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+					return
+				}
+				gotForm = r.Form
+				if gotMethod == "answerCallbackQuery" {
+					writeTelegramResponse(w, true)
+					return
+				}
+				writeTelegramResponse(w, map[string]interface{}{"message_id": 42, "date": 1, "chat": map[string]interface{}{"id": 123456789, "type": "private"}})
+			})
+
+			err := tt.call(client)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want substring %q", err, tt.wantErr)
+				}
+				if got := nonGetMeCalls.Load(); got != 0 {
+					t.Errorf("requests sent = %d, want 0", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error = %v", err)
+			}
+			if got := nonGetMeCalls.Load(); got != 1 {
+				t.Fatalf("requests sent = %d, want 1", got)
+			}
+			if gotMethod != tt.wantMethod {
+				t.Errorf("method = %q, want %q", gotMethod, tt.wantMethod)
+			}
+			if tt.checkForm != nil {
+				tt.checkForm(t, gotForm)
+			}
+		})
+	}
+}
+
+func TestAnswerCallbackRetriesRateLimit(t *testing.T) {
+	var attempts atomic.Int32
+	rec := &sleepRecorder{}
+	client := newTestClientWithSleep(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bottest-token/getMe":
+			writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+		case "/bottest-token/answerCallbackQuery":
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"ok":          false,
+					"error_code":  http.StatusTooManyRequests,
+					"description": "Too Many Requests: retry after 1",
+					"parameters":  map[string]interface{}{"retry_after": 1},
+				})
+				return
+			}
+			writeTelegramResponse(w, true)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}, rec.sleep)
+
+	if err := client.AnswerCallback("cbq-429", "Expired"); err != nil {
+		t.Fatalf("AnswerCallback() error = %v, want success after retry", err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("answerCallbackQuery attempts = %d, want 2", got)
+	}
+	if len(rec.waits) != 1 || rec.waits[0] != time.Second {
+		t.Errorf("recorded sleeps = %v, want [1s]", rec.waits)
+	}
+}

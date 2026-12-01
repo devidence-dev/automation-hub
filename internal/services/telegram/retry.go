@@ -15,6 +15,12 @@ type sender interface {
 	Send(c tgbotapi.Chattable) (tgbotapi.Message, error)
 }
 
+// requester is implemented by *tgbotapi.BotAPI for endpoints whose result is not a Message
+// (such as answerCallbackQuery, which returns a boolean).
+type requester interface {
+	Request(c tgbotapi.Chattable) (*tgbotapi.APIResponse, error)
+}
+
 // Delayer decides whether a failed attempt is retried and how long to wait before the next one.
 // attempt is the 1-based number of the attempt that failed.
 type Delayer interface {
@@ -89,14 +95,47 @@ func (r RetryingSender) withLogger(logger *zap.Logger) RetryingSender {
 // Send sends c and retries it as the backoff allows. When it gives up, the error reports the
 // number of attempts made.
 func (r RetryingSender) Send(c tgbotapi.Chattable) (tgbotapi.Message, error) {
+	var msg tgbotapi.Message
+	err := r.do(func() error {
+		var callErr error
+		msg, callErr = r.next.Send(c)
+		return callErr
+	})
+	if err != nil {
+		return tgbotapi.Message{}, err
+	}
+	return msg, nil
+}
+
+// Request sends c through Request when supported (falling back to Send) and retries it with
+// the same backoff policy as Send.
+func (r RetryingSender) Request(c tgbotapi.Chattable) (*tgbotapi.APIResponse, error) {
+	req, ok := r.next.(requester)
+	if !ok {
+		_, err := r.Send(c)
+		return nil, err
+	}
+	var resp *tgbotapi.APIResponse
+	err := r.do(func() error {
+		var callErr error
+		resp, callErr = req.Request(c)
+		return callErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (r RetryingSender) do(call func() error) error {
 	for attempt := 1; ; attempt++ {
-		msg, err := r.next.Send(c)
+		err := call()
 		if err == nil {
-			return msg, nil
+			return nil
 		}
 		wait, retry := r.nextWait(attempt, err)
 		if !retry {
-			return tgbotapi.Message{}, fmt.Errorf("failed to send message after %d attempts: %w", attempt, err)
+			return fmt.Errorf("failed to send message after %d attempts: %w", attempt, err)
 		}
 		r.sleep(wait)
 	}

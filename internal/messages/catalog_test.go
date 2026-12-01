@@ -216,3 +216,84 @@ func TestEmailRoutingSyncTexts(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchAndMenuTexts(t *testing.T) {
+	cat := mustLoad(t, nil)
+	watchVars := map[string]string{
+		"namespace":  "internal-apps",
+		"deployment": "automation-hub",
+		"revision":   "8",
+		"images":     "v1.2.3",
+	}
+	timeoutVars := map[string]string{
+		"namespace":  "internal-apps",
+		"deployment": "automation-hub",
+		"revision":   "8",
+		"images":     "v1.2.3",
+		"timeout":    "10m0s",
+	}
+	tests := []struct {
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{key: "watch.started", vars: watchVars, want: "🔄 <b>Rollout started</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
+		{key: "watch.completed", vars: watchVars, want: "✅ <b>Rollout completed</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
+		{key: "watch.failed", vars: watchVars, want: "❌ <b>Rollout failed</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
+		{key: "watch.timed_out", vars: timeoutVars, want: "⏱️ <b>Rollout timed out</b> after 10m0s · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"},
+		{key: "menu.title", want: "🔄 Select a Deployment to restart:"},
+		{key: "menu.confirm", vars: map[string]string{"namespace": "infrastructure", "deployment": "github-runner"}, want: "⚠️ Restart infrastructure/github-runner?"},
+		{key: "menu.cancelled", want: "❎ Restart cancelled."},
+		{key: "menu.empty", want: "ℹ️ No Deployments found in the allowed namespaces."},
+		{key: "menu.expired", want: "⏳ This menu action has expired. Run the command again."},
+		{key: "menu.unauthorized", want: "🚫 You are not authorized to run this command."},
+		{key: "menu.failed", want: "❌ Failed to load Deployments. Check the hub logs or try again later."},
+		{key: "menu.page", vars: map[string]string{"page": "1", "total": "5"}, want: "Page 1 of 5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			got, err := cat.Render(tt.key, tt.vars)
+			if err != nil || got != tt.want {
+				t.Errorf("Render(%s) = %q, %v; want %q", tt.key, got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCatalogRejectsUnknownPlaceholder(t *testing.T) {
+	tests := []struct {
+		name      string
+		overrides map[string]any
+		wantKey   string
+		wantPH    string
+	}{
+		{
+			name: "watch.completed with {pod}",
+			overrides: map[string]any{
+				"watch": map[string]any{
+					"completed": "✅ {namespace}/{deployment} rev {revision} {images} {pod}",
+				},
+			},
+			wantKey: "watch.completed",
+			wantPH:  "{pod}",
+		},
+		{
+			name: "menu.page with {extra}",
+			overrides: map[string]any{
+				"menu": map[string]any{
+					"page": "Page {page} of {total} {extra}",
+				},
+			},
+			wantKey: "menu.page",
+			wantPH:  "{extra}",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(tt.overrides)
+			if err == nil || !strings.Contains(err.Error(), tt.wantKey) || !strings.Contains(err.Error(), tt.wantPH) {
+				t.Errorf("Load() error = %v, want one naming %s and %s", err, tt.wantKey, tt.wantPH)
+			}
+		})
+	}
+}

@@ -162,7 +162,7 @@ func TestValidateBotCommands(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := validateBotCommands(tt.workflows, tt.restarts, tt.jobs); (err != nil) != tt.wantErr {
+			if err := validateBotCommands(tt.workflows, tt.restarts, tt.jobs, nil); (err != nil) != tt.wantErr {
 				t.Errorf("validateBotCommands() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
@@ -444,4 +444,248 @@ dependency_report:
 	if !cfg.DependencyReport.Ignored("devidence-dev/homelab", "kubernetes/apps/bitwarden/values.yaml") {
 		t.Errorf("Ignore = %+v, want bitwarden ignored", cfg.DependencyReport.Ignore)
 	}
+}
+
+func TestDeploymentConfig(t *testing.T) {
+	const allowedNS = "kubernetes:\n  allowed_namespaces: [\"internal-apps\", \"infrastructure\"]\n"
+	const validWatch = allowedNS + "deployment_watch:\n  telegram_chat_id: \"123456789\"\n"
+	const validMenu = allowedNS + "deployment_menu:\n  allowed_chat_ids: [\"123456789\"]\n"
+
+	t.Run("sections omitted leave pointers nil", func(t *testing.T) {
+		cfg, err := loadYAML(t, serverOnly)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.DeploymentWatch != nil || cfg.DeploymentMenu != nil {
+			t.Errorf("DeploymentWatch=%+v DeploymentMenu=%+v, want both nil", cfg.DeploymentWatch, cfg.DeploymentMenu)
+		}
+	})
+
+	t.Run("defaults applied when keys omitted", func(t *testing.T) {
+		cfg, err := loadYAML(t, validWatch+"deployment_menu:\n  allowed_chat_ids: [\"123456789\"]\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !reflect.DeepEqual(cfg.Kubernetes.AllowedNamespaces, []string{"internal-apps", "infrastructure"}) {
+			t.Errorf("AllowedNamespaces = %v", cfg.Kubernetes.AllowedNamespaces)
+		}
+		w := cfg.DeploymentWatch
+		if w == nil {
+			t.Fatal("DeploymentWatch = nil")
+		}
+		if w.Debounce != 10*time.Second || w.RolloutTimeout != 10*time.Minute || w.PollInterval != 15*time.Second ||
+			w.ReconnectBackoff.Min != time.Second || w.ReconnectBackoff.Max != time.Minute {
+			t.Errorf("DeploymentWatch defaults = %+v, want 10s/10m/15s/1s..1m", w)
+		}
+		m := cfg.DeploymentMenu
+		if m == nil {
+			t.Fatal("DeploymentMenu = nil")
+		}
+		if m.Command != "restart" || m.PageSize != 8 || m.ConfirmTimeout != 2*time.Minute {
+			t.Errorf("DeploymentMenu defaults = %+v, want restart/8/2m", m)
+		}
+	})
+
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "custom valid watch and menu",
+			yaml: allowedNS + `
+deployment_watch:
+  telegram_chat_id: "123"
+  debounce: "5s"
+  rollout_timeout: "5m"
+  poll_interval: "10s"
+  reconnect_backoff:
+    min: "2s"
+    max: "30s"
+deployment_menu:
+  command: "pick_restart"
+  description: "Restart a Deployment"
+  allowed_chat_ids: []
+  page_size: 10
+  confirm_timeout: "1m"
+`,
+		},
+		{
+			name:    "watch without allowlist",
+			yaml:    "deployment_watch:\n  telegram_chat_id: \"123\"\n",
+			wantErr: "kubernetes.allowed_namespaces",
+		},
+		{
+			name:    "watch with empty allowlist",
+			yaml:    "kubernetes:\n  allowed_namespaces: []\ndeployment_watch:\n  telegram_chat_id: \"123\"\n",
+			wantErr: "kubernetes.allowed_namespaces",
+		},
+		{
+			name:    "menu with empty allowlist",
+			yaml:    "kubernetes:\n  allowed_namespaces: []\ndeployment_menu:\n  allowed_chat_ids: [\"123\"]\n",
+			wantErr: "kubernetes.allowed_namespaces",
+		},
+		{
+			name:    "allowlist as string rejected",
+			yaml:    "kubernetes:\n  allowed_namespaces: \"internal-apps\"\ndeployment_watch:\n  telegram_chat_id: \"123\"\n",
+			wantErr: "kubernetes.allowed_namespaces",
+		},
+		{
+			name:    "missing telegram_chat_id",
+			yaml:    allowedNS + "deployment_watch:\n  debounce: \"10s\"\n",
+			wantErr: "deployment_watch.telegram_chat_id",
+		},
+		{
+			name:    "zero debounce",
+			yaml:    validWatch + "  debounce: \"0s\"\n",
+			wantErr: "deployment_watch.debounce",
+		},
+		{
+			name:    "zero rollout_timeout",
+			yaml:    validWatch + "  rollout_timeout: \"0s\"\n",
+			wantErr: "deployment_watch.rollout_timeout",
+		},
+		{
+			name:    "zero poll_interval",
+			yaml:    validWatch + "  poll_interval: \"0s\"\n",
+			wantErr: "deployment_watch.poll_interval",
+		},
+		{
+			name:    "zero reconnect_backoff.min",
+			yaml:    validWatch + "  reconnect_backoff:\n    min: \"0s\"\n",
+			wantErr: "deployment_watch.reconnect_backoff.min",
+		},
+		{
+			name:    "zero reconnect_backoff.max",
+			yaml:    validWatch + "  reconnect_backoff:\n    max: \"0s\"\n",
+			wantErr: "deployment_watch.reconnect_backoff.max",
+		},
+		{
+			name:    "inverted backoff bounds",
+			yaml:    validWatch + "  reconnect_backoff:\n    min: \"2m\"\n    max: \"1m\"\n",
+			wantErr: "deployment_watch.reconnect_backoff.min",
+		},
+		{
+			name:    "unparsable rollout_timeout",
+			yaml:    validWatch + "  rollout_timeout: \"soon\"\n",
+			wantErr: "deployment_watch.rollout_timeout",
+		},
+		{
+			name:    "unitless debounce rejected",
+			yaml:    validWatch + "  debounce: 10\n",
+			wantErr: "deployment_watch.debounce",
+		},
+		{
+			name:    "page_size zero rejected",
+			yaml:    validMenu + "  page_size: 0\n",
+			wantErr: "deployment_menu.page_size",
+		},
+		{
+			name:    "page_size eleven rejected",
+			yaml:    validMenu + "  page_size: 11\n",
+			wantErr: "deployment_menu.page_size",
+		},
+		{
+			name:    "zero confirm_timeout rejected",
+			yaml:    validMenu + "  confirm_timeout: \"0s\"\n",
+			wantErr: "deployment_menu.confirm_timeout",
+		},
+		{
+			name:    "unparsable confirm_timeout rejected",
+			yaml:    validMenu + "  confirm_timeout: \"soon\"\n",
+			wantErr: "deployment_menu.confirm_timeout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadYAML(t, serverOnly+tt.yaml)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Load() error = %v, want it to name %s", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateBotCommandsMenu(t *testing.T) {
+	tests := []struct {
+		name      string
+		workflows []WorkflowCommandConfig
+		restarts  []RestartCommandConfig
+		jobs      []JobCommandConfig
+		menu      *DeploymentMenuConfig
+		wantErr   string
+	}{
+		{
+			name:      "valid distinct menu command",
+			workflows: []WorkflowCommandConfig{{Command: "run_cleanup"}},
+			restarts:  []RestartCommandConfig{{Command: "restart_runner"}},
+			jobs:      []JobCommandConfig{{Command: "run_dependency_report"}},
+			menu:      &DeploymentMenuConfig{Command: "restart"},
+		},
+		{
+			name:    "invalid menu command characters",
+			menu:    &DeploymentMenuConfig{Command: "restart-app"},
+			wantErr: "deployment_menu.command",
+		},
+		{
+			name:    "empty menu command rejected",
+			menu:    &DeploymentMenuConfig{Command: ""},
+			wantErr: "deployment_menu.command",
+		},
+		{
+			name:     "duplicate restart_runner rejected",
+			restarts: []RestartCommandConfig{{Command: "restart_runner"}},
+			menu:     &DeploymentMenuConfig{Command: "restart_runner"},
+			wantErr:  "deployment_menu.command",
+		},
+		{
+			name:      "duplicate workflow command rejected",
+			workflows: []WorkflowCommandConfig{{Command: "run_cleanup"}},
+			menu:      &DeploymentMenuConfig{Command: "run_cleanup"},
+			wantErr:   "deployment_menu.command",
+		},
+		{
+			name:    "duplicate job command rejected",
+			jobs:    []JobCommandConfig{{Command: "run_dependency_report"}},
+			menu:    &DeploymentMenuConfig{Command: "run_dependency_report"},
+			wantErr: "deployment_menu.command",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateBotCommands(tt.workflows, tt.restarts, tt.jobs, tt.menu)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateBotCommands() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("validateBotCommands() error = %v, want it to name %s", err, tt.wantErr)
+			}
+		})
+	}
+
+	t.Run("full config load rejects duplicate restart_runner", func(t *testing.T) {
+		_, err := loadYAML(t, serverOnly+`
+kubernetes:
+  allowed_namespaces: ["internal-apps"]
+restarts:
+  - command: "restart_runner"
+    namespace: "infrastructure"
+    deployment: "github-runner"
+deployment_menu:
+  command: "restart_runner"
+`)
+		if err == nil || !strings.Contains(err.Error(), "deployment_menu.command") {
+			t.Errorf("Load() error = %v, want it to name deployment_menu.command", err)
+		}
+	})
 }

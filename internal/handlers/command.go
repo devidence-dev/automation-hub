@@ -92,10 +92,14 @@ func (r replier) send(chatID, text string) {
 }
 
 // NewCommandSpecs returns one spec per configured command, in config order: workflows, restarts,
-// then jobs. A client the config does not use stays a nil interface.
+// jobs, then the deployment menu. A client the config does not use stays a nil interface.
 func NewCommandSpecs(deps BotHandlerDeps) []CommandSpec {
 	d := deps.withDefaults()
-	specs := make([]CommandSpec, 0, len(d.Workflows)+len(d.Restarts)+len(d.Jobs))
+	extra := 0
+	if d.DeploymentMenu != nil {
+		extra = 1
+	}
+	specs := make([]CommandSpec, 0, len(d.Workflows)+len(d.Restarts)+len(d.Jobs)+extra)
 	for _, workflow := range d.Workflows {
 		specs = append(specs, newWorkflowCommand(d, workflow))
 	}
@@ -104,6 +108,9 @@ func NewCommandSpecs(deps BotHandlerDeps) []CommandSpec {
 	}
 	for _, job := range d.Jobs {
 		specs = append(specs, newJobCommand(d, job))
+	}
+	if d.DeploymentMenu != nil {
+		specs = append(specs, newDeploymentMenuCommand(d, *d.DeploymentMenu))
 	}
 	return specs
 }
@@ -125,6 +132,16 @@ func (d BotHandlerDeps) withDefaults() BotHandlerDeps {
 	}
 	if d.RestartReady.PollInterval <= 0 {
 		d.RestartReady.PollInterval = config.DefaultRestartPollInterval
+	}
+	if d.InlineClient == nil {
+		if inline, ok := d.TelegramClient.(InlineMessenger); ok {
+			d.InlineClient = inline
+		}
+	}
+	if d.DeploymentLister == nil {
+		if lister, ok := d.KubeClient.(DeploymentLister); ok {
+			d.DeploymentLister = lister
+		}
 	}
 	return d
 }

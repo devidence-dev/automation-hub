@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"automation-hub/internal/config"
 	"automation-hub/internal/handlers"
 	"automation-hub/internal/messages"
+	"automation-hub/internal/services/kube"
 )
 
 type noopSender struct{}
@@ -317,6 +321,112 @@ func TestNewKubeClientNilWhenUnconfigured(t *testing.T) {
 	}
 }
 
+func TestRegisterCommandsOrder(t *testing.T) {
+	tests := []struct {
+		name          string
+		deps          handlers.BotHandlerDeps
+		wantCommands  []string
+		wantSchedules []string
+	}{
+		{
+			name: "workflow, restart, job, then deployment menu",
+			deps: handlers.BotHandlerDeps{
+				Workflows:      []config.WorkflowCommandConfig{{Command: "run_cleanup", Description: "Cleanup", Schedule: "0 9 * * 2,5"}},
+				Restarts:       []config.RestartCommandConfig{{Command: "restart_runner", Description: "Restart"}},
+				Jobs:           []config.JobCommandConfig{{Command: "run_dependency_report", Description: "Report", Schedule: "0 9 * * 1"}},
+				DeploymentMenu: &config.DeploymentMenuConfig{Command: "restart", Description: "Restart a Deployment", PageSize: 8, ConfirmTimeout: 2 * time.Minute},
+			},
+			wantCommands:  []string{"run_cleanup", "restart_runner", "run_dependency_report", "restart"},
+			wantSchedules: []string{"run_cleanup", "run_dependency_report"},
+		},
+		{
+			name: "custom menu command published last without default restart",
+			deps: handlers.BotHandlerDeps{
+				Workflows:      []config.WorkflowCommandConfig{{Command: "run_cleanup", Description: "Cleanup"}},
+				Restarts:       []config.RestartCommandConfig{{Command: "restart_runner", Description: "Restart"}},
+				DeploymentMenu: &config.DeploymentMenuConfig{Command: "pick_restart", Description: "Pick Deployment", PageSize: 5, ConfirmTimeout: 2 * time.Minute},
+			},
+			wantCommands: []string{"run_cleanup", "restart_runner", "pick_restart"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			menu, adder := &fakeMenu{}, &fakeAdder{}
+			if err := registerCommands(menu, adder, handlers.NewScheduledRunner(tt.deps), handlers.NewCommandSpecs(tt.deps)); err != nil {
+				t.Fatalf("registerCommands() error = %v", err)
+			}
+			var got []string
+			for _, c := range menu.commands {
+				got = append(got, c.Command)
+			}
+			if strings.Join(got, ",") != strings.Join(tt.wantCommands, ",") {
+				t.Errorf("commands = %v, want %v", got, tt.wantCommands)
+			}
+			if strings.Join(adder.names, ",") != strings.Join(tt.wantSchedules, ",") {
+				t.Errorf("schedules = %v, want %v", adder.names, tt.wantSchedules)
+			}
+		})
+	}
+}
+
+func TestMenuRequiresWorkflowBotToken(t *testing.T) {
+	tests := []struct {
+		name           string
+		cfg            *config.Config
+		wantErr        bool
+		wantErrContain string
+		wantNeedsKube  bool
+	}{
+		{
+			name:          "no commands returns nil without token",
+			cfg:           &config.Config{},
+			wantErr:       false,
+			wantNeedsKube: false,
+		},
+		{
+			name: "menu without workflow_bot.bot_token fails",
+			cfg: &config.Config{
+				DeploymentMenu: &config.DeploymentMenuConfig{
+					Command:        "restart",
+					PageSize:       8,
+					ConfirmTimeout: 2 * time.Minute,
+				},
+			},
+			wantErr:        true,
+			wantErrContain: "workflow_bot bot_token",
+			wantNeedsKube:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := needsKubeClient(tt.cfg); got != tt.wantNeedsKube {
+				t.Errorf("needsKubeClient() = %v, want %v", got, tt.wantNeedsKube)
+			}
+			client, handler, err := setupWorkflowBot(tt.cfg, &fakeAdder{}, zap.NewNop())
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("setupWorkflowBot() error = nil, want error containing %q", tt.wantErrContain)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrContain) {
+					t.Errorf("setupWorkflowBot() error = %q, want it to contain %q", err.Error(), tt.wantErrContain)
+				}
+				if client != nil || handler != nil {
+					t.Errorf("expected nil client and handler on error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("setupWorkflowBot() unexpected error = %v", err)
+			}
+			if client != nil || handler != nil {
+				t.Errorf("expected nil client and handler when no commands configured")
+			}
+		})
+	}
+}
+
 func TestSetupEmailRoutingSync(t *testing.T) {
 	t.Run("disabled when nil", func(t *testing.T) {
 		adder := &fakeAdder{}
@@ -352,4 +462,185 @@ func TestSetupEmailRoutingSync(t *testing.T) {
 			t.Errorf("registered schedules = %v, want [email_routing_sync]", adder.names)
 		}
 	})
+}
+
+type fakeDeploymentWatchClient struct {
+	listCalls  atomic.Int32
+	watchCalls atomic.Int32
+	items      []kube.Deployment
+	events     []kube.WatchEvent[kube.Deployment]
+}
+
+func (f *fakeDeploymentWatchClient) ListDeployments(context.Context) ([]kube.Deployment, string, error) {
+	f.listCalls.Add(1)
+	return f.items, "100", nil
+}
+
+func (f *fakeDeploymentWatchClient) WatchDeployments(ctx context.Context, _ string, handle func(kube.WatchEvent[kube.Deployment])) error {
+	f.watchCalls.Add(1)
+	for _, ev := range f.events {
+		handle(ev)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type captureHTMLMessenger struct {
+	mu      sync.Mutex
+	chatIDs []string
+	texts   []string
+	notify  chan struct{}
+}
+
+func (m *captureHTMLMessenger) SendHTML(chatID, message string) error {
+	m.mu.Lock()
+	m.chatIDs = append(m.chatIDs, chatID)
+	m.texts = append(m.texts, message)
+	m.mu.Unlock()
+	if m.notify != nil {
+		select {
+		case m.notify <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func TestSetupDeploymentWatch(t *testing.T) {
+	cat, err := messages.Load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedItems := []kube.Deployment{
+		{
+			Namespace:          "internal-apps",
+			Name:               "automation-hub",
+			Generation:         7,
+			ObservedGeneration: 7,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+			Revision:           "7",
+			Images:             []string{"ghcr.io/example/hub:v1.0.0"},
+		},
+	}
+	watchEvents := []kube.WatchEvent[kube.Deployment]{
+		{
+			Type:            kube.WatchModified,
+			ResourceVersion: "101",
+			Object: kube.Deployment{
+				Namespace:          "monitoring",
+				Name:               "grafana",
+				Generation:         2,
+				ObservedGeneration: 2,
+				Replicas:           1,
+				UpdatedReplicas:    1,
+				ReadyReplicas:      1,
+				AvailableReplicas:  1,
+				Revision:           "2",
+				Images:             []string{"grafana/grafana:11.0"},
+			},
+		},
+		{
+			Type:            kube.WatchModified,
+			ResourceVersion: "102",
+			Object: kube.Deployment{
+				Namespace:          "internal-apps",
+				Name:               "automation-hub",
+				Generation:         8,
+				ObservedGeneration: 8,
+				Replicas:           1,
+				UpdatedReplicas:    1,
+				ReadyReplicas:      1,
+				AvailableReplicas:  1,
+				Revision:           "8",
+				Images:             []string{"ghcr.io/example/hub:v1.1.0"},
+			},
+		},
+	}
+
+	tests := []struct {
+		name        string
+		cfg         *config.Config
+		wantStarted bool
+		wantChatID  string
+	}{
+		{
+			name:        "disabled when deployment_watch is absent",
+			cfg:         &config.Config{Catalog: cat},
+			wantStarted: false,
+		},
+		{
+			name: "starts watcher goroutine and notifies configured chat",
+			cfg: &config.Config{
+				Catalog: cat,
+				Kubernetes: config.KubernetesConfig{
+					AllowedNamespaces: []string{"internal-apps"},
+				},
+				DeploymentWatch: &config.DeploymentWatchConfig{
+					TelegramChatID: "987654321",
+					Debounce:       10 * time.Second,
+					RolloutTimeout: 10 * time.Minute,
+					PollInterval:   time.Hour,
+					ReconnectBackoff: config.ReconnectBackoffConfig{
+						Min: time.Second,
+						Max: time.Minute,
+					},
+				},
+			},
+			wantStarted: true,
+			wantChatID:  "987654321",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			client := &fakeDeploymentWatchClient{items: seedItems, events: watchEvents}
+			messenger := &captureHTMLMessenger{notify: make(chan struct{}, 1)}
+
+			done := startDeploymentWatch(ctx, tt.cfg, client, messenger, zap.NewNop())
+			if !tt.wantStarted {
+				if done != nil {
+					t.Fatal("startDeploymentWatch() started a goroutine when disabled")
+				}
+				if client.listCalls.Load() != 0 || client.watchCalls.Load() != 0 {
+					t.Errorf("kube calls = (list=%d, watch=%d), want (0, 0)", client.listCalls.Load(), client.watchCalls.Load())
+				}
+				return
+			}
+			if done == nil {
+				t.Fatal("startDeploymentWatch() returned nil when deployment_watch is configured")
+			}
+
+			select {
+			case <-messenger.notify:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for watch notification")
+			}
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("watcher goroutine did not stop after context cancellation")
+			}
+
+			if client.listCalls.Load() != 1 || client.watchCalls.Load() != 1 {
+				t.Errorf("kube calls = (list=%d, watch=%d), want (1, 1)", client.listCalls.Load(), client.watchCalls.Load())
+			}
+			messenger.mu.Lock()
+			defer messenger.mu.Unlock()
+			if len(messenger.chatIDs) != 1 || messenger.chatIDs[0] != tt.wantChatID {
+				t.Errorf("notified chats = %v, want [%s]", messenger.chatIDs, tt.wantChatID)
+			}
+			if !strings.Contains(messenger.texts[0], "internal-apps/automation-hub") {
+				t.Errorf("message = %q, want internal-apps/automation-hub", messenger.texts[0])
+			}
+		})
+	}
 }

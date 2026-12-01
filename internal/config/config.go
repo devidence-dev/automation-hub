@@ -27,6 +27,12 @@ const (
 	keyTelegramExpectContinueTimeout = "telegram.http.expect_continue_timeout"
 	keyTelegramRetryBackoff          = "telegram.http.retry_backoff"
 	keyTelegramMaxRetryAfter         = "telegram.http.max_retry_after"
+	keyDeploymentWatchDebounce       = "deployment_watch.debounce"
+	keyDeploymentWatchRolloutTimeout = "deployment_watch.rollout_timeout"
+	keyDeploymentWatchPollInterval   = "deployment_watch.poll_interval"
+	keyDeploymentWatchBackoffMin     = "deployment_watch.reconnect_backoff.min"
+	keyDeploymentWatchBackoffMax     = "deployment_watch.reconnect_backoff.max"
+	keyDeploymentMenuConfirmTimeout  = "deployment_menu.confirm_timeout"
 )
 
 // Defaults for the values the config may leave out. They keep today's behavior.
@@ -60,6 +66,20 @@ const (
 	DefaultGitHubWebURL        = "https://github.com"
 	DefaultRestartTimeout      = 3 * time.Minute
 	DefaultRestartPollInterval = 5 * time.Second
+)
+
+// Defaults and bounds of deployment_watch and deployment_menu. They apply only when their section is present.
+const (
+	defaultDeploymentWatchDebounce       = 10 * time.Second
+	defaultDeploymentWatchRolloutTimeout = 10 * time.Minute
+	defaultDeploymentWatchPollInterval   = 15 * time.Second
+	defaultDeploymentWatchBackoffMin     = time.Second
+	defaultDeploymentWatchBackoffMax     = time.Minute
+	defaultDeploymentMenuCommand         = "restart"
+	defaultDeploymentMenuPageSize        = 8
+	minDeploymentMenuPageSize            = 1
+	maxDeploymentMenuPageSize            = 10
+	defaultDeploymentMenuConfirmTimeout  = 2 * time.Minute
 )
 
 // Defaults of the HTTP settings. Each equals the value the code used before the settings were configurable.
@@ -104,7 +124,11 @@ type Config struct {
 	DependencyReport *DependencyReportConfig `mapstructure:"dependency_report"`
 	// EmailRoutingSync is nil when the section is absent, which disables the sync task.
 	EmailRoutingSync *EmailRoutingSyncConfig `mapstructure:"email_routing_sync"`
-	Hook             []WebhookConfig         `mapstructure:"hook"`
+	// DeploymentWatch is nil when the section is absent, which disables the Deployment rollout watcher.
+	DeploymentWatch *DeploymentWatchConfig `mapstructure:"deployment_watch"`
+	// DeploymentMenu is nil when the section is absent, which disables the Deployment restart menu command.
+	DeploymentMenu *DeploymentMenuConfig `mapstructure:"deployment_menu"`
+	Hook           []WebhookConfig       `mapstructure:"hook"`
 	// Messages overrides single keys of the message catalog, with the nested keys of the defaults.
 	Messages map[string]any `mapstructure:"messages"`
 	// Location and Catalog are set by Load from Timezone and Messages.
@@ -235,7 +259,34 @@ type GitHubConfig struct {
 
 // KubernetesConfig holds the settings of the in-cluster Kubernetes client.
 type KubernetesConfig struct {
-	HTTP KubernetesHTTPConfig `mapstructure:"http"`
+	HTTP              KubernetesHTTPConfig `mapstructure:"http"`
+	AllowedNamespaces []string             `mapstructure:"allowed_namespaces"`
+}
+
+// ReconnectBackoffConfig bounds exponential reconnect delays between watch attempts.
+type ReconnectBackoffConfig struct {
+	Min time.Duration `mapstructure:"min"`
+	Max time.Duration `mapstructure:"max"`
+}
+
+// DeploymentWatchConfig configures the cluster-wide Deployment rollout watcher.
+// It is nil when the section is absent, which disables the watcher.
+type DeploymentWatchConfig struct {
+	TelegramChatID   string                 `mapstructure:"telegram_chat_id"`
+	Debounce         time.Duration          `mapstructure:"debounce"`
+	RolloutTimeout   time.Duration          `mapstructure:"rollout_timeout"`
+	PollInterval     time.Duration          `mapstructure:"poll_interval"`
+	ReconnectBackoff ReconnectBackoffConfig `mapstructure:"reconnect_backoff"`
+}
+
+// DeploymentMenuConfig configures the interactive Telegram Deployment restart menu.
+// It is nil when the section is absent, which disables the menu command.
+type DeploymentMenuConfig struct {
+	Command        string        `mapstructure:"command"`
+	Description    string        `mapstructure:"description"`
+	AllowedChatIDs []string      `mapstructure:"allowed_chat_ids"`
+	PageSize       int           `mapstructure:"page_size"`
+	ConfirmTimeout time.Duration `mapstructure:"confirm_timeout"`
 }
 
 // HTTPConfig holds the transport values of one client section. Each section embeds it, so the keys
@@ -486,13 +537,22 @@ func loadFrom(configPaths []string) (*Config, error) {
 	if err := resolve(&config); err != nil {
 		return nil, err
 	}
-	if err := validateBotCommands(config.Workflows, config.Restarts, config.Jobs); err != nil {
+	if err := validateBotCommands(config.Workflows, config.Restarts, config.Jobs, config.DeploymentMenu); err != nil {
 		return nil, err
 	}
 	if err := validateSchedules(config.Workflows, config.Jobs); err != nil {
 		return nil, err
 	}
 	if err := validateJobs(config.Jobs); err != nil {
+		return nil, err
+	}
+	if err := validateAllowedNamespaces(config.Kubernetes.AllowedNamespaces, config.DeploymentWatch != nil || config.DeploymentMenu != nil); err != nil {
+		return nil, err
+	}
+	if err := validateDeploymentWatch(config.DeploymentWatch); err != nil {
+		return nil, err
+	}
+	if err := validateDeploymentMenu(config.DeploymentMenu); err != nil {
 		return nil, err
 	}
 	if err := validateDependencyReport(config.DependencyReport); err != nil {
@@ -567,6 +627,9 @@ var durationKeys = []string{
 	"email_routing_sync.cloudflare.http.tls_handshake_timeout", "email_routing_sync.cloudflare.http.keep_alive",
 	"email_routing_sync.cloudflare.http.idle_conn_timeout",
 	"restart_ready.timeout", "restart_ready.poll_interval",
+	keyDeploymentWatchDebounce, keyDeploymentWatchRolloutTimeout, keyDeploymentWatchPollInterval,
+	keyDeploymentWatchBackoffMin, keyDeploymentWatchBackoffMax,
+	keyDeploymentMenuConfirmTimeout,
 }
 
 // validateDurationUnits rejects a duration key that the config file sets to a non-string value.
@@ -750,6 +813,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.EmailRoutingSync != nil {
 		applyEmailRoutingSyncDefaults(cfg.EmailRoutingSync)
 	}
+	if cfg.DeploymentWatch != nil {
+		applyDeploymentWatchDefaults(cfg.DeploymentWatch)
+	}
+	if cfg.DeploymentMenu != nil {
+		applyDeploymentMenuDefaults(cfg.DeploymentMenu)
+	}
 }
 
 // applyTelegramHTTPDefaults derives the Telegram request and header timeouts from poll_timeout when
@@ -796,10 +865,10 @@ func loadLocation(name string) (*time.Location, error) {
 }
 
 // validateBotCommands checks command names against Telegram's format rules
-// and rejects duplicates across workflows, restarts AND jobs together, since all
+// and rejects duplicates across workflows, restarts, jobs AND deployment_menu together, since all
 // are registered on the same bot and share one command namespace.
-func validateBotCommands(workflows []WorkflowCommandConfig, restarts []RestartCommandConfig, jobs []JobCommandConfig) error {
-	seen := make(map[string]struct{}, len(workflows)+len(restarts)+len(jobs))
+func validateBotCommands(workflows []WorkflowCommandConfig, restarts []RestartCommandConfig, jobs []JobCommandConfig, menu *DeploymentMenuConfig) error {
+	seen := make(map[string]struct{}, len(workflows)+len(restarts)+len(jobs)+1)
 	check := func(command string) error {
 		if !telegramCommandPattern.MatchString(command) {
 			return fmt.Errorf("invalid bot command %q: must match %s", command, telegramCommandPattern.String())
@@ -825,7 +894,106 @@ func validateBotCommands(workflows []WorkflowCommandConfig, restarts []RestartCo
 			return err
 		}
 	}
+	if menu != nil {
+		if !telegramCommandPattern.MatchString(menu.Command) {
+			return fmt.Errorf("deployment_menu.command %q is invalid: must match %s", menu.Command, telegramCommandPattern.String())
+		}
+		if _, exists := seen[menu.Command]; exists {
+			return fmt.Errorf("deployment_menu.command %q duplicates another bot command", menu.Command)
+		}
+	}
 	return nil
+}
+
+// applyDeploymentWatchDefaults fills unset deployment_watch durations using viper.IsSet so
+// explicit zero values reach validation instead of silently taking defaults.
+func applyDeploymentWatchDefaults(w *DeploymentWatchConfig) {
+	if !viper.IsSet(keyDeploymentWatchDebounce) {
+		w.Debounce = defaultDeploymentWatchDebounce
+	}
+	if !viper.IsSet(keyDeploymentWatchRolloutTimeout) {
+		w.RolloutTimeout = defaultDeploymentWatchRolloutTimeout
+	}
+	if !viper.IsSet(keyDeploymentWatchPollInterval) {
+		w.PollInterval = defaultDeploymentWatchPollInterval
+	}
+	if !viper.IsSet(keyDeploymentWatchBackoffMin) {
+		w.ReconnectBackoff.Min = defaultDeploymentWatchBackoffMin
+	}
+	if !viper.IsSet(keyDeploymentWatchBackoffMax) {
+		w.ReconnectBackoff.Max = defaultDeploymentWatchBackoffMax
+	}
+}
+
+// applyDeploymentMenuDefaults fills unset deployment_menu settings using viper.IsSet so
+// explicit zero or empty values reach validation instead of silently taking defaults.
+func applyDeploymentMenuDefaults(m *DeploymentMenuConfig) {
+	if !viper.IsSet("deployment_menu.command") {
+		m.Command = defaultDeploymentMenuCommand
+	}
+	if !viper.IsSet("deployment_menu.page_size") {
+		m.PageSize = defaultDeploymentMenuPageSize
+	}
+	if !viper.IsSet(keyDeploymentMenuConfirmTimeout) {
+		m.ConfirmTimeout = defaultDeploymentMenuConfirmTimeout
+	}
+}
+
+// validateAllowedNamespaces requires a non-empty YAML list of non-blank namespaces when
+// deployment_watch or deployment_menu is configured.
+func validateAllowedNamespaces(namespaces []string, required bool) error {
+	if _, isString := viper.Get("kubernetes.allowed_namespaces").(string); isString {
+		return fmt.Errorf("kubernetes.allowed_namespaces must be a YAML list")
+	}
+	if !required {
+		return nil
+	}
+	if len(namespaces) == 0 {
+		return fmt.Errorf("kubernetes.allowed_namespaces must not be empty when deployment_watch or deployment_menu is configured")
+	}
+	for _, ns := range namespaces {
+		if strings.TrimSpace(ns) == "" {
+			return fmt.Errorf("kubernetes.allowed_namespaces must not contain empty namespace names")
+		}
+	}
+	return nil
+}
+
+// validateDeploymentWatch checks chat ID, positive durations, and backoff bounds for deployment_watch.
+func validateDeploymentWatch(w *DeploymentWatchConfig) error {
+	if w == nil {
+		return nil
+	}
+	if strings.TrimSpace(w.TelegramChatID) == "" {
+		return fmt.Errorf("deployment_watch.telegram_chat_id is required")
+	}
+	if err := requirePositive(
+		namedDuration{keyDeploymentWatchDebounce, w.Debounce},
+		namedDuration{keyDeploymentWatchRolloutTimeout, w.RolloutTimeout},
+		namedDuration{keyDeploymentWatchPollInterval, w.PollInterval},
+		namedDuration{keyDeploymentWatchBackoffMin, w.ReconnectBackoff.Min},
+		namedDuration{keyDeploymentWatchBackoffMax, w.ReconnectBackoff.Max},
+	); err != nil {
+		return err
+	}
+	if w.ReconnectBackoff.Min > w.ReconnectBackoff.Max {
+		return fmt.Errorf("%s (%s) must not exceed %s (%s)",
+			keyDeploymentWatchBackoffMin, w.ReconnectBackoff.Min,
+			keyDeploymentWatchBackoffMax, w.ReconnectBackoff.Max)
+	}
+	return nil
+}
+
+// validateDeploymentMenu checks page_size bounds and positive confirm_timeout for deployment_menu.
+func validateDeploymentMenu(m *DeploymentMenuConfig) error {
+	if m == nil {
+		return nil
+	}
+	if m.PageSize < minDeploymentMenuPageSize || m.PageSize > maxDeploymentMenuPageSize {
+		return fmt.Errorf("deployment_menu.page_size must be between %d and %d, got %d",
+			minDeploymentMenuPageSize, maxDeploymentMenuPageSize, m.PageSize)
+	}
+	return requirePositive(namedDuration{keyDeploymentMenuConfirmTimeout, m.ConfirmTimeout})
 }
 
 // validateSchedules parses every non-empty schedule with the scheduler's parser,

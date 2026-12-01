@@ -85,6 +85,12 @@ restarts:
 #   timeout: "3m"
 #   poll_interval: "5s"
 
+# Namespaces the Deployment watch and the restart menu may see. Required, non-empty, when
+# deployment_watch or deployment_menu is set. The hub filters on this list in code, so RBAC
+# does not widen the scope. The kubernetes.http keys are in the commented block at the top.
+kubernetes:
+  allowed_namespaces: ["internal-apps", "infrastructure"]
+
 jobs:
   # Creates a one-off Kubernetes Job from a suspended CronJob template, like
   # `kubectl create job --from=cronjob/dependency-report -n internal-apps`.
@@ -96,6 +102,27 @@ jobs:
     cronjob: "dependency-report"
     allowed_chat_ids: ["{{TELEGRAM_ADMIN_CHAT_ID}}"]
     schedule: "0 9 * * 1"  # Mondays at 09:00
+
+# Optional: posts a message when a Deployment rollout in kubernetes.allowed_namespaces starts,
+# completes, fails or times out. Needs the ClusterRole described in README.md. Messages go through
+# the "telegram" bot. The optional keys are shown with their defaults; min must not exceed max.
+deployment_watch:
+  telegram_chat_id: "{{TELEGRAM_DEPLOYMENT_WATCH_CHAT_ID}}"
+  # debounce: "10s"          # started waits this long; a rollout that completes sooner posts only completed
+  # rollout_timeout: "10m"   # timed out is posted after this long
+  # poll_interval: "15s"     # how often the rollout timers are checked
+  # reconnect_backoff:
+  #   min: "1s"
+  #   max: "1m"              # longest delay between watch reconnects
+
+# Optional: a Telegram command that lists the Deployments in the allowed namespaces as buttons,
+# asks for confirmation, then restarts the chosen one. Answered through the "workflow_bot" client.
+deployment_menu:
+  command: "restart"                                # must be unique among all bot commands
+  description: "Restart a Deployment"
+  allowed_chat_ids: ["{{TELEGRAM_ADMIN_CHAT_ID}}"]
+  # page_size: 8             # Deployments per page, 1 to 10
+  # confirm_timeout: "2m"    # the Yes/No prompt expires after this
 
 # Enables the dependency report webhook, called by the Job's reporter container
 # (multipart: exit_code, pod, log_tail, report; header X-Report-Token). The report
@@ -166,6 +193,11 @@ dependency_report:
 # Bot texts (the defaults are under "bot:" in internal/messages/default.yaml), for example:
 # bot:
 #   unknown_command: "❔ Comando no existe."
+# The deployment watch and restart menu texts are under "watch:" and "menu:" in the same file. Keep their placeholders.
+# watch:
+#   completed: "✅ <b>Rollout completed</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+# menu:
+#   page: "Page {page} of {total}"
 
 email:
   host: "{{EMAIL_HOST}}"

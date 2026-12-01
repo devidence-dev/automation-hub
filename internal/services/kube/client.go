@@ -4,12 +4,15 @@
 package kube
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,12 +50,13 @@ const defaultTestTimeout = 15 * time.Second
 
 // Client is the small subset of the Kubernetes API needed by automation-hub.
 type Client struct {
-	token      string
-	httpClient *http.Client
-	baseURL    string
-	maxBytes   int64 // caps every response body the client reads
-	logger     *zap.Logger
-	now        func() time.Time // overridden in tests
+	token       string
+	httpClient  *http.Client
+	watchClient *http.Client
+	baseURL     string
+	maxBytes    int64 // caps every response body the client reads
+	logger      *zap.Logger
+	now         func() time.Time // overridden in tests
 }
 
 // NewInClusterClient builds a Client from the ServiceAccount token, CA
@@ -60,18 +64,22 @@ type Client struct {
 // settings are the transport values of kubernetes.http; the TLS config is always
 // the ServiceAccount CA. maxResponseBytes caps every response body.
 func NewInClusterClient(logger *zap.Logger, settings httpx.Settings, maxResponseBytes int64) (*Client, error) {
+	return newInClusterClient(serviceAccountDir, logger, settings, maxResponseBytes)
+}
+
+func newInClusterClient(saDir string, logger *zap.Logger, settings httpx.Settings, maxResponseBytes int64) (*Client, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" || port == "" {
 		return nil, fmt.Errorf("not running inside a Kubernetes pod: KUBERNETES_SERVICE_HOST/PORT not set")
 	}
 
-	token, err := os.ReadFile(serviceAccountDir + "/token")
+	token, err := os.ReadFile(saDir + "/token")
 	if err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 
-	caCert, err := os.ReadFile(serviceAccountDir + "/ca.crt")
+	caCert, err := os.ReadFile(saDir + "/ca.crt")
 	if err != nil {
 		return nil, fmt.Errorf("read service account CA certificate: %w", err)
 	}
@@ -81,7 +89,10 @@ func NewInClusterClient(logger *zap.Logger, settings httpx.Settings, maxResponse
 	}
 
 	httpClient := httpx.NewClient(settings)
-	return newClient(strings.TrimSpace(string(token)), httpClient, "https://"+net.JoinHostPort(host, port), maxResponseBytes, logger), nil
+	watchSettings := settings
+	watchSettings.Timeout = 0
+	watchClient := httpx.NewClient(watchSettings)
+	return newClient(strings.TrimSpace(string(token)), httpClient, watchClient, "https://"+net.JoinHostPort(host, port), maxResponseBytes, logger), nil
 }
 
 // withServiceAccountCA returns settings whose TLS config trusts only the certificates in caPEM.
@@ -99,14 +110,24 @@ func NewClientWithBaseURL(token, baseURL string, httpClient *http.Client, logger
 	if httpClient == nil {
 		httpClient = httpx.NewClient(httpx.Settings{Timeout: defaultTestTimeout})
 	}
-	return newClient(token, httpClient, baseURL, httpx.DefaultMaxResponseBytes, logger)
+	watchClient := *httpClient
+	watchClient.Timeout = 0
+	return newClient(token, httpClient, &watchClient, baseURL, httpx.DefaultMaxResponseBytes, logger)
 }
 
-func newClient(token string, httpClient *http.Client, baseURL string, maxBytes int64, logger *zap.Logger) *Client {
+func newClient(token string, httpClient, watchClient *http.Client, baseURL string, maxBytes int64, logger *zap.Logger) *Client {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &Client{token: token, httpClient: httpClient, baseURL: strings.TrimRight(baseURL, "/"), maxBytes: maxBytes, logger: logger, now: time.Now}
+	return &Client{
+		token:       token,
+		httpClient:  httpClient,
+		watchClient: watchClient,
+		baseURL:     strings.TrimRight(baseURL, "/"),
+		maxBytes:    maxBytes,
+		logger:      logger,
+		now:         time.Now,
+	}
 }
 
 // RestartDeployment triggers a rollout restart, the same effect as
@@ -357,4 +378,151 @@ func (c *Client) doJSON(ctx context.Context, call apiCall) error {
 // resourceURL fills a path format with the namespace and name, escaping each as a path segment.
 func resourceURL(baseURL, pathFormat, namespace, name string) string {
 	return baseURL + fmt.Sprintf(pathFormat, url.PathEscape(namespace), url.PathEscape(name))
+}
+
+// ErrResourceVersionGone indicates the API server rejected a watch because the requested
+// resourceVersion is too old (HTTP 410 Gone or a watch ERROR event with code 410).
+var ErrResourceVersionGone = errors.New("resource version gone")
+
+// ErrEventTooLarge indicates a single newline-delimited watch event exceeded maxResponseBytes.
+var ErrEventTooLarge = errors.New("event too large")
+
+// WatchEventType is the type field of a Kubernetes watch event.
+type WatchEventType string
+
+const (
+	WatchAdded    WatchEventType = "ADDED"
+	WatchModified WatchEventType = "MODIFIED"
+	WatchDeleted  WatchEventType = "DELETED"
+	WatchBookmark WatchEventType = "BOOKMARK"
+)
+
+// WatchEvent is one decoded event from a Kubernetes watch stream.
+type WatchEvent[T any] struct {
+	Type            WatchEventType
+	Object          T
+	ResourceVersion string
+}
+
+type rawWatchEvent struct {
+	Type   string          `json:"type"`
+	Object json.RawMessage `json:"object"`
+}
+
+type watchStatusError struct {
+	Code    int    `json:"code"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+// listResource performs a GET on path using doJSON and decodes the response into out.
+func (c *Client) listResource(ctx context.Context, path string, out any) error {
+	return c.doJSON(ctx, apiCall{
+		method:     http.MethodGet,
+		endpoint:   c.baseURL + path,
+		wantStatus: http.StatusOK,
+		out:        out,
+	})
+}
+
+// watchResource opens a long-lived watch stream on path from resourceVersion and reads
+// newline-delimited JSON events incrementally without buffering the whole response body.
+// It uses watchClient (Timeout: 0) and sends no timeoutSeconds query parameter.
+func (c *Client) watchResource(ctx context.Context, path, resourceVersion string, handle func(eventType string, object json.RawMessage) error) error {
+	endpoint, err := watchURL(c.baseURL, path, resourceVersion)
+	if err != nil {
+		return fmt.Errorf("build watch URL: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("create watch request: %w", err)
+	}
+	req.Header.Set("Authorization", bearerPrefix+c.token)
+	req.Header.Set("Accept", mediaTypeJSON)
+
+	resp, err := c.watchClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("send watch request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusGone {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, c.maxBytes))
+		if msg := strings.TrimSpace(string(body)); msg != "" {
+			return fmt.Errorf("%w: %s", ErrResourceVersionGone, msg)
+		}
+		return ErrResourceVersionGone
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, c.maxBytes))
+		return fmt.Errorf("status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	return c.scanWatchStream(ctx, resp.Body, handle)
+}
+
+func watchURL(baseURL, path, resourceVersion string) (string, error) {
+	u, err := url.Parse(baseURL + path)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("watch", "true")
+	q.Set("allowWatchBookmarks", "true")
+	if resourceVersion != "" {
+		q.Set("resourceVersion", resourceVersion)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (c *Client) scanWatchStream(ctx context.Context, body io.Reader, handle func(eventType string, object json.RawMessage) error) error {
+	maxTokenSize := int(c.maxBytes)
+	if maxTokenSize <= 0 {
+		maxTokenSize = int(httpx.DefaultMaxResponseBytes)
+	}
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, min(4096, maxTokenSize)), maxTokenSize)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var ev rawWatchEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			return fmt.Errorf("decode watch event: %w", err)
+		}
+		if ev.Type == "ERROR" {
+			return parseWatchError(ev.Object)
+		}
+		if err := handle(ev.Type, ev.Object); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return fmt.Errorf("%w: %w", ErrEventTooLarge, err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("read watch stream: %w", err)
+	}
+	return nil
+}
+
+func parseWatchError(raw json.RawMessage) error {
+	var st watchStatusError
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("decode watch error: %w", err)
+	}
+	if st.Code == http.StatusGone {
+		if st.Message != "" {
+			return fmt.Errorf("%w: %s", ErrResourceVersionGone, st.Message)
+		}
+		return ErrResourceVersionGone
+	}
+	return fmt.Errorf("watch error (code %d, %s): %s", st.Code, st.Reason, st.Message)
 }

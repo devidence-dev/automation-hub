@@ -17,6 +17,7 @@ import (
 
 	"automation-hub/internal/config"
 	"automation-hub/internal/handlers"
+	"automation-hub/internal/services/deploywatch"
 	"automation-hub/internal/services/email"
 	"automation-hub/internal/services/emailsync"
 	"automation-hub/internal/services/github"
@@ -46,7 +47,10 @@ func main() {
 	// Initialize services
 	telegramClient := newTelegramClient(cfg, cfg.Telegram.BotToken, logger)
 	lazy := &lazyScheduler{loc: loc, logger: logger}
-	workflowBotClient, botHandler := setupWorkflowBot(cfg, lazy, logger)
+	workflowBotClient, botHandler, err := setupWorkflowBot(cfg, lazy, logger)
+	if err != nil {
+		logger.Fatal("Failed to setup workflow bot", zap.Error(err))
+	}
 	if err := setupEmailRoutingSync(cfg, telegramClient, lazy, logger); err != nil {
 		logger.Fatal("Failed to register email routing sync", zap.Error(err))
 	}
@@ -70,6 +74,7 @@ func main() {
 	if workflowBotClient != nil {
 		go workflowBotClient.StartPolling(ctx, botHandler.Handle)
 	}
+	startDeploymentWatch(ctx, cfg, newDeploymentWatchClient(cfg, logger), telegramClient, logger)
 
 	srv := newHTTPServer(cfg, telegramClient, logger)
 	startServer(srv, logger)
@@ -84,38 +89,97 @@ func main() {
 }
 
 // setupWorkflowBot builds the command bot and its handler when any workflow,
-// restart or job is configured, and registers their commands and schedules.
+// restart, job or deployment menu is configured, and registers their commands and schedules.
 // Without commands it returns nil values.
-func setupWorkflowBot(cfg *config.Config, adder scheduleAdder, logger *zap.Logger) (*telegram.Client, *handlers.BotHandler) {
-	if len(cfg.Workflows) == 0 && len(cfg.Restarts) == 0 && len(cfg.Jobs) == 0 {
-		return nil, nil
+func setupWorkflowBot(cfg *config.Config, adder scheduleAdder, logger *zap.Logger) (*telegram.Client, *handlers.BotHandler, error) {
+	if !hasBotCommands(cfg) {
+		return nil, nil, nil
 	}
 	if cfg.WorkflowBot.BotToken == "" {
-		logger.Fatal("workflow_bot bot_token is required when workflows, restarts or jobs are configured")
+		return nil, nil, errors.New("workflow_bot bot_token is required when workflows, restarts, jobs or deployment_menu are configured")
 	}
 	workflowBotClient := newTelegramClient(cfg, cfg.WorkflowBot.BotToken, logger)
 
 	kubeClient := newKubeClient(cfg, logger)
 	deps := handlers.BotHandlerDeps{
-		GitHubClient:   newGitHubClient(cfg, logger),
-		KubeClient:     kubeClient,
-		TelegramClient: workflowBotClient,
-		JobClient:      kubeClient,
-		Workflows:      cfg.Workflows,
-		Restarts:       cfg.Restarts,
-		Jobs:           cfg.Jobs,
-		GitHubWebURL:   cfg.GitHub.WebURL,
-		RestartReady:   cfg.RestartReady,
-		Catalog:        cfg.Catalog,
-		Logger:         logger,
+		GitHubClient:      newGitHubClient(cfg, logger),
+		KubeClient:        kubeClient,
+		DeploymentLister:  kubeClient,
+		TelegramClient:    workflowBotClient,
+		InlineClient:      workflowBotClient,
+		JobClient:         kubeClient,
+		Workflows:         cfg.Workflows,
+		Restarts:          cfg.Restarts,
+		Jobs:              cfg.Jobs,
+		DeploymentMenu:    cfg.DeploymentMenu,
+		AllowedNamespaces: cfg.Kubernetes.AllowedNamespaces,
+		GitHubWebURL:      cfg.GitHub.WebURL,
+		RestartReady:      cfg.RestartReady,
+		Catalog:           cfg.Catalog,
+		Logger:            logger,
 	}
 	specs := handlers.NewCommandSpecs(deps)
 	botHandler := handlers.NewBotHandler(deps, specs)
 
 	if err := registerCommands(workflowBotClient, adder, handlers.NewScheduledRunner(deps), specs); err != nil {
-		logger.Fatal("Failed to register bot commands", zap.Error(err))
+		return nil, nil, fmt.Errorf("register bot commands: %w", err)
 	}
-	return workflowBotClient, botHandler
+	return workflowBotClient, botHandler, nil
+}
+
+// hasBotCommands reports whether any command that runs on the workflow bot is configured.
+func hasBotCommands(cfg *config.Config) bool {
+	return len(cfg.Workflows) > 0 || len(cfg.Restarts) > 0 || len(cfg.Jobs) > 0 || cfg.DeploymentMenu != nil
+}
+
+// setupDeploymentWatch builds the Deployment rollout watcher when deployment_watch is configured.
+// Without the section it returns nil, so no Kubernetes watch request is started.
+func setupDeploymentWatch(
+	cfg *config.Config,
+	kubeClient deploywatch.DeploymentClient,
+	messenger deploywatch.HTMLMessenger,
+	logger *zap.Logger,
+) *deploywatch.Watcher[kube.Deployment] {
+	if cfg.DeploymentWatch == nil || kubeClient == nil {
+		return nil
+	}
+	w := cfg.DeploymentWatch
+	source := deploywatch.NewFilter(
+		deploywatch.NewKubeDeploymentSource(kubeClient),
+		cfg.Kubernetes.AllowedNamespaces,
+		func(d kube.Deployment) string { return d.Namespace },
+	)
+	reducer := deploywatch.NewDeploymentReducer(deploywatch.DeploymentReducerConfig{
+		Debounce:       w.Debounce,
+		RolloutTimeout: w.RolloutTimeout,
+	})
+	notifier := deploywatch.NewCatalogNotifier(cfg.Catalog, messenger, w.TelegramChatID, logger)
+	return deploywatch.NewWatcher(source, reducer, notifier, deploywatch.WatcherConfig{
+		PollInterval: w.PollInterval,
+		BackoffMin:   w.ReconnectBackoff.Min,
+		BackoffMax:   w.ReconnectBackoff.Max,
+	}, logger)
+}
+
+// startDeploymentWatch starts the Deployment rollout watcher in a goroutine tied to ctx.
+// It returns a channel closed when the goroutine exits, or nil when the watcher is disabled.
+func startDeploymentWatch(
+	ctx context.Context,
+	cfg *config.Config,
+	kubeClient deploywatch.DeploymentClient,
+	messenger deploywatch.HTMLMessenger,
+	logger *zap.Logger,
+) <-chan struct{} {
+	watcher := setupDeploymentWatch(cfg, kubeClient, messenger, logger)
+	if watcher == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.Run(ctx)
+	}()
+	return done
 }
 
 // setupEmailRoutingSync registers the scheduled lldap -> Cloudflare Email Routing destination sync
@@ -223,14 +287,32 @@ func newGitHubClient(cfg *config.Config, logger *zap.Logger) handlers.WorkflowDi
 	}, logger)
 }
 
-// newKubeClient returns nil, an untyped nil interface, when no restart or job is configured.
+// needsKubeClient reports whether any Kubernetes-backed bot feature is configured.
+func needsKubeClient(cfg *config.Config) bool {
+	return len(cfg.Restarts) > 0 || len(cfg.Jobs) > 0 || cfg.DeploymentMenu != nil
+}
+
+// newDeploymentWatchClient returns the Kubernetes client of the rollout watcher, or nil when
+// deployment_watch is not configured.
+func newDeploymentWatchClient(cfg *config.Config, logger *zap.Logger) deploywatch.DeploymentClient {
+	if cfg.DeploymentWatch == nil {
+		return nil
+	}
+	client, err := kube.NewInClusterClient(logger, cfg.Kubernetes.HTTP.Settings(), cfg.Kubernetes.HTTP.MaxResponseBytes)
+	if err != nil {
+		logger.Fatal("Failed to build Kubernetes client for the deployment watch", zap.Error(err))
+	}
+	return client
+}
+
+// newKubeClient returns nil, an untyped nil interface, when no restart, job or deployment menu is configured.
 func newKubeClient(cfg *config.Config, logger *zap.Logger) handlers.KubeClient {
-	if len(cfg.Restarts) == 0 && len(cfg.Jobs) == 0 {
+	if !needsKubeClient(cfg) {
 		return nil
 	}
 	kubeClient, err := kube.NewInClusterClient(logger, cfg.Kubernetes.HTTP.Settings(), cfg.Kubernetes.HTTP.MaxResponseBytes)
 	if err != nil {
-		logger.Fatal("Failed to build Kubernetes client for restarts or jobs", zap.Error(err))
+		logger.Fatal("Failed to build Kubernetes client for restarts, jobs or deployment menu", zap.Error(err))
 	}
 	return kubeClient
 }

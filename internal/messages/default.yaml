@@ -152,3 +152,17 @@ email_routing_sync:
   created_footer: "Users must open the verification link sent by Cloudflare."
   limit_warning: "⚠️ Approaching Cloudflare destination limit: {total}/{limit} addresses used."
   failed: "❌ <b>Email Routing sync failed</b> ({stage}). Check the hub logs."
+watch:
+  started: "🔄 <b>Rollout started</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+  completed: "✅ <b>Rollout completed</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+  failed: "❌ <b>Rollout failed</b> · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+  timed_out: "⏱️ <b>Rollout timed out</b> after {timeout} · <code>{namespace}/{deployment}</code> (rev {revision})\n🏷️ {images}"
+menu:
+  title: "🔄 Select a Deployment to restart:"
+  confirm: "⚠️ Restart {namespace}/{deployment}?"
+  cancelled: "❎ Restart cancelled."
+  empty: "ℹ️ No Deployments found in the allowed namespaces."
+  expired: "⏳ This menu action has expired. Run the command again."
+  unauthorized: "🚫 You are not authorized to run this command."
+  failed: "❌ Failed to load Deployments. Check the hub logs or try again later."
+  page: "Page {page} of {total}"

@@ -182,6 +182,31 @@ jobs:
     schedule: "0 9 * * 1"
 ```
 
+### 🚦 Deployment rollout watch and restart menu
+
+`deployment_watch` posts started, completed, failed or timed-out messages for Deployment rollouts in `kubernetes.allowed_namespaces`. `deployment_menu` adds a command (`restart` here) that lists those Deployments as buttons, asks for confirmation and restarts the one chosen. Both are off when omitted. Either one needs `kubernetes.allowed_namespaces` (a non-empty list), and the menu also needs `workflow_bot.bot_token`. Example:
+
+```yaml
+kubernetes:
+  allowed_namespaces: ["internal-apps", "infrastructure"]
+deployment_watch:
+  telegram_chat_id: "123456789"
+  debounce: "10s"                  # optional; a rollout that completes sooner posts only completed
+  rollout_timeout: "10m"           # optional; timed out is posted after this
+  poll_interval: "15s"             # optional
+  reconnect_backoff: {min: "1s", max: "1m"}  # optional; min must not exceed max
+deployment_menu:
+  command: "restart"               # must be unique among all bot commands
+  description: "Restart a Deployment"
+  allowed_chat_ids: ["123456789"]
+  page_size: 8                     # optional; 1 to 10
+  confirm_timeout: "2m"            # optional; the Yes/No prompt expires after this
+```
+
+RBAC (homelab repo, user step): one ClusterRole `automation-hub-deployment-watch` with `apps` `deployments` verbs `get`, `list`, `watch` and `patch`, bound to ServiceAccount `automation-hub` in `internal-apps`. No `pods` or `replicasets` rule is needed. Namespaces are limited by `kubernetes.allowed_namespaces` in the hub, so no per-namespace RoleBinding is needed.
+
+Texts are the `watch.*` and `menu.*` keys of `internal/messages/default.yaml` (`watch.started`, `watch.completed`, `watch.failed`, `watch.timed_out`, `menu.title`, `menu.confirm`, `menu.cancelled`, `menu.empty`, `menu.expired`, `menu.unauthorized`, `menu.failed`, `menu.page`). Override them under `messages:` as for the bot texts. Watch texts use `{namespace}`, `{deployment}`, `{revision}` and `{images}` (`{timeout}` for timed out); `menu.confirm` uses `{namespace}` and `{deployment}`; `menu.page` uses `{page}` and `{total}`.
+
 ### ⚙️ Bot settings
 
 All bot values are optional. The defaults keep the current behavior:
