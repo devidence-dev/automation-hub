@@ -670,6 +670,18 @@ type callbackKeyboard struct {
 	} `json:"inline_keyboard"`
 }
 
+// inlineKeyboardCase is one inline keyboard entry point: call runs it against a client,
+// and wantMethod and checkForm inspect the single request it must send.
+type inlineKeyboardCase struct {
+	name         string
+	useNilClient bool
+	uninitClient bool
+	call         func(*Client) error
+	wantMethod   string
+	wantErr      string
+	checkForm    func(*testing.T, url.Values)
+}
+
 func TestInlineKeyboardEntryPoints(t *testing.T) {
 	twoButtons := [][]CallbackButton{
 		{
@@ -684,35 +696,14 @@ func TestInlineKeyboardEntryPoints(t *testing.T) {
 		{{Text: "TooLong", Data: strings.Repeat("a", MaxCallbackDataBytes+1)}},
 	}
 
-	tests := []struct {
-		name         string
-		useNilClient bool
-		uninitClient bool
-		call         func(*Client) error
-		wantMethod   string
-		wantErr      string
-		checkForm    func(*testing.T, url.Values)
-	}{
+	tests := []inlineKeyboardCase{
 		{
 			name: "SendInlineKeyboard sends callback buttons",
 			call: func(c *Client) error {
 				return c.SendInlineKeyboard("123456789", "Pick one", twoButtons)
 			},
 			wantMethod: "sendMessage",
-			checkForm: func(t *testing.T, form url.Values) {
-				if form.Get("chat_id") != "123456789" || form.Get("text") != "Pick one" {
-					t.Errorf("unexpected form: %v", form)
-				}
-				var kb callbackKeyboard
-				if err := json.Unmarshal([]byte(form.Get("reply_markup")), &kb); err != nil {
-					t.Fatalf("unmarshal reply_markup: %v", err)
-				}
-				if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
-					kb.InlineKeyboard[0][0].Text != "Yes" || kb.InlineKeyboard[0][0].CallbackData != "y|1" ||
-					kb.InlineKeyboard[0][1].Text != "Cancel" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
-					t.Errorf("keyboard = %+v", kb)
-				}
-			},
+			checkForm:  checkSendInlineKeyboardForm,
 		},
 		{
 			name: "SendInlineKeyboard accepts 64-byte callback data",
@@ -727,19 +718,7 @@ func TestInlineKeyboardEntryPoints(t *testing.T) {
 				return c.EditInlineKeyboard("123456789", 42, "Confirm?", twoButtons)
 			},
 			wantMethod: "editMessageText",
-			checkForm: func(t *testing.T, form url.Values) {
-				if form.Get("chat_id") != "123456789" || form.Get("message_id") != "42" || form.Get("text") != "Confirm?" {
-					t.Errorf("unexpected form: %v", form)
-				}
-				var kb callbackKeyboard
-				if err := json.Unmarshal([]byte(form.Get("reply_markup")), &kb); err != nil {
-					t.Fatalf("unmarshal reply_markup: %v", err)
-				}
-				if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
-					kb.InlineKeyboard[0][0].CallbackData != "y|1" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
-					t.Errorf("keyboard = %+v", kb)
-				}
-			},
+			checkForm:  checkEditInlineKeyboardForm,
 		},
 		{
 			name: "EditInlineKeyboard with empty rows clears keyboard",
@@ -747,11 +726,7 @@ func TestInlineKeyboardEntryPoints(t *testing.T) {
 				return c.EditInlineKeyboard("123456789", 42, "Cancelled.", nil)
 			},
 			wantMethod: "editMessageText",
-			checkForm: func(t *testing.T, form url.Values) {
-				if got := form.Get("reply_markup"); got != `{"inline_keyboard":[]}` {
-					t.Errorf("reply_markup = %q, want empty inline_keyboard", got)
-				}
-			},
+			checkForm:  checkClearedInlineKeyboardForm,
 		},
 		{
 			name: "AnswerCallback sends callback_query_id and text",
@@ -759,11 +734,7 @@ func TestInlineKeyboardEntryPoints(t *testing.T) {
 				return c.AnswerCallback("cbq-99", "Done")
 			},
 			wantMethod: "answerCallbackQuery",
-			checkForm: func(t *testing.T, form url.Values) {
-				if form.Get("callback_query_id") != "cbq-99" || form.Get("text") != "Done" {
-					t.Errorf("unexpected form: %v", form)
-				}
-			},
+			checkForm:  checkAnswerCallbackForm,
 		},
 		{
 			name: "SendInlineKeyboard rejects non-numeric chat ID without request",
@@ -818,79 +789,165 @@ func TestInlineKeyboardEntryPoints(t *testing.T) {
 			name:         "uninitialized client returns nil without request",
 			uninitClient: true,
 			call: func(c *Client) error {
-				if err := c.SendInlineKeyboard("123456789", "Pick", twoButtons); err != nil {
-					return err
-				}
-				if err := c.EditInlineKeyboard("123456789", 42, "Edit", twoButtons); err != nil {
-					return err
-				}
-				return c.AnswerCallback("cbq-1", "ok")
+				return callAllInlineKeyboardEntryPoints(c, twoButtons)
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.useNilClient {
-				var nilClient *Client
-				if err := tt.call(nilClient); err != nil {
-					t.Fatalf("nil client call returned %v, want nil", err)
-				}
-				return
-			}
-			if tt.uninitClient {
-				if err := tt.call(&Client{logger: zap.NewNop()}); err != nil {
-					t.Fatalf("uninitialized client call returned %v, want nil", err)
-				}
-				return
-			}
-
-			var nonGetMeCalls atomic.Int32
-			var gotForm url.Values
-			var gotMethod string
-			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, "/getMe") {
-					writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
-					return
-				}
-				nonGetMeCalls.Add(1)
-				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
-				gotMethod = parts[len(parts)-1]
-				if err := r.ParseForm(); err != nil {
-					t.Error(err)
-					return
-				}
-				gotForm = r.Form
-				if gotMethod == "answerCallbackQuery" {
-					writeTelegramResponse(w, true)
-					return
-				}
-				writeTelegramResponse(w, map[string]interface{}{"message_id": 42, "date": 1, "chat": map[string]interface{}{"id": 123456789, "type": "private"}})
-			})
-
-			err := tt.call(client)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("error = %v, want substring %q", err, tt.wantErr)
-				}
-				if got := nonGetMeCalls.Load(); got != 0 {
-					t.Errorf("requests sent = %d, want 0", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error = %v", err)
-			}
-			if got := nonGetMeCalls.Load(); got != 1 {
-				t.Fatalf("requests sent = %d, want 1", got)
-			}
-			if gotMethod != tt.wantMethod {
-				t.Errorf("method = %q, want %q", gotMethod, tt.wantMethod)
-			}
-			if tt.checkForm != nil {
-				tt.checkForm(t, gotForm)
-			}
+			runInlineKeyboardCase(t, tt)
 		})
+	}
+}
+
+// runInlineKeyboardCase runs tt with a nil or uninitialized client, or against a recording fake API.
+func runInlineKeyboardCase(t *testing.T, tt inlineKeyboardCase) {
+	t.Helper()
+	switch {
+	case tt.useNilClient:
+		var nilClient *Client
+		if err := tt.call(nilClient); err != nil {
+			t.Fatalf("nil client call returned %v, want nil", err)
+		}
+	case tt.uninitClient:
+		if err := tt.call(&Client{logger: zap.NewNop()}); err != nil {
+			t.Fatalf("uninitialized client call returned %v, want nil", err)
+		}
+	default:
+		runRecordedInlineKeyboardCase(t, tt)
+	}
+}
+
+// inlineRequestRecorder is the fake Telegram API of one case: it counts the requests other than getMe
+// and keeps the method and form of the latest one.
+type inlineRequestRecorder struct {
+	requests atomic.Int32
+	method   string
+	form     url.Values
+}
+
+// serve answers getMe and records every other request.
+func (rec *inlineRequestRecorder) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	if strings.HasSuffix(r.URL.Path, "/getMe") {
+		writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+		return
+	}
+	rec.requests.Add(1)
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	rec.method = parts[len(parts)-1]
+	if err := r.ParseForm(); err != nil {
+		t.Error(err)
+		return
+	}
+	rec.form = r.Form
+	if rec.method == "answerCallbackQuery" {
+		writeTelegramResponse(w, true)
+		return
+	}
+	writeTelegramResponse(w, map[string]interface{}{"message_id": 42, "date": 1, "chat": map[string]interface{}{"id": 123456789, "type": "private"}})
+}
+
+// runRecordedInlineKeyboardCase runs tt against the recording fake API and checks the one request it sends.
+func runRecordedInlineKeyboardCase(t *testing.T, tt inlineKeyboardCase) {
+	t.Helper()
+	rec := &inlineRequestRecorder{}
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		rec.serve(t, w, r)
+	})
+
+	err := tt.call(client)
+	if tt.wantErr != "" {
+		assertRejectedWithoutRequest(t, err, tt.wantErr, rec)
+		return
+	}
+	if err != nil {
+		t.Fatalf("unexpected error = %v", err)
+	}
+	if got := rec.requests.Load(); got != 1 {
+		t.Fatalf("requests sent = %d, want 1", got)
+	}
+	if rec.method != tt.wantMethod {
+		t.Errorf("method = %q, want %q", rec.method, tt.wantMethod)
+	}
+	if tt.checkForm != nil {
+		tt.checkForm(t, rec.form)
+	}
+}
+
+// assertRejectedWithoutRequest checks err names wantErr and that no request reached the API.
+func assertRejectedWithoutRequest(t *testing.T, err error, wantErr string, rec *inlineRequestRecorder) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("error = %v, want substring %q", err, wantErr)
+	}
+	if got := rec.requests.Load(); got != 0 {
+		t.Errorf("requests sent = %d, want 0", got)
+	}
+}
+
+// callAllInlineKeyboardEntryPoints calls every inline keyboard entry point and stops at the first error.
+func callAllInlineKeyboardEntryPoints(c *Client, buttons [][]CallbackButton) error {
+	if err := c.SendInlineKeyboard("123456789", "Pick", buttons); err != nil {
+		return err
+	}
+	if err := c.EditInlineKeyboard("123456789", 42, "Edit", buttons); err != nil {
+		return err
+	}
+	return c.AnswerCallback("cbq-1", "ok")
+}
+
+// decodeReplyMarkup unmarshals the reply_markup form field into a callbackKeyboard.
+func decodeReplyMarkup(t *testing.T, form url.Values) callbackKeyboard {
+	t.Helper()
+	var kb callbackKeyboard
+	if err := json.Unmarshal([]byte(form.Get("reply_markup")), &kb); err != nil {
+		t.Fatalf("unmarshal reply_markup: %v", err)
+	}
+	return kb
+}
+
+// checkSendInlineKeyboardForm checks the sendMessage form of the labelled two-button keyboard.
+func checkSendInlineKeyboardForm(t *testing.T, form url.Values) {
+	t.Helper()
+	if form.Get("chat_id") != "123456789" || form.Get("text") != "Pick one" {
+		t.Errorf("unexpected form: %v", form)
+	}
+	kb := decodeReplyMarkup(t, form)
+	if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
+		kb.InlineKeyboard[0][0].Text != "Yes" || kb.InlineKeyboard[0][0].CallbackData != "y|1" ||
+		kb.InlineKeyboard[0][1].Text != "Cancel" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
+		t.Errorf("keyboard = %+v", kb)
+	}
+}
+
+// checkEditInlineKeyboardForm checks the editMessageText form of the two-button keyboard.
+func checkEditInlineKeyboardForm(t *testing.T, form url.Values) {
+	t.Helper()
+	if form.Get("chat_id") != "123456789" || form.Get("message_id") != "42" || form.Get("text") != "Confirm?" {
+		t.Errorf("unexpected form: %v", form)
+	}
+	kb := decodeReplyMarkup(t, form)
+	if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 2 ||
+		kb.InlineKeyboard[0][0].CallbackData != "y|1" || kb.InlineKeyboard[0][1].CallbackData != "n|1" {
+		t.Errorf("keyboard = %+v", kb)
+	}
+}
+
+// checkClearedInlineKeyboardForm checks that an edit with no rows sends an empty inline_keyboard.
+func checkClearedInlineKeyboardForm(t *testing.T, form url.Values) {
+	t.Helper()
+	if got := form.Get("reply_markup"); got != `{"inline_keyboard":[]}` {
+		t.Errorf("reply_markup = %q, want empty inline_keyboard", got)
+	}
+}
+
+// checkAnswerCallbackForm checks the answerCallbackQuery form.
+func checkAnswerCallbackForm(t *testing.T, form url.Values) {
+	t.Helper()
+	if form.Get("callback_query_id") != "cbq-99" || form.Get("text") != "Done" {
+		t.Errorf("unexpected form: %v", form)
 	}
 }
 

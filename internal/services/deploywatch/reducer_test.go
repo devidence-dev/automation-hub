@@ -36,35 +36,53 @@ func makeDeployment(ns, name string, gen, obsGen int64, replicas, updated, ready
 func runReducerSteps(t *testing.T, r *DeploymentReducer, steps []reducerStep) {
 	t.Helper()
 	for i, step := range steps {
-		var got []Message
-		switch step.kind {
-		case "apply":
-			got = r.Apply(step.ev, step.at)
-		case "sweep":
-			got = r.Sweep(step.at)
-		default:
-			t.Fatalf("step %d: unknown kind %q", i, step.kind)
-		}
-		if len(got) != len(step.wantKeys) {
-			t.Fatalf("step %d (%s at %s): got %d messages (%v), want %d (%v)",
-				i, step.kind, step.at.Format(time.TimeOnly), len(got), got, len(step.wantKeys), step.wantKeys)
-		}
-		for j, wantKey := range step.wantKeys {
-			if got[j].Key != wantKey {
-				t.Errorf("step %d msg[%d].Key = %q, want %q", i, j, got[j].Key, wantKey)
-			}
-		}
+		got := runReducerStep(t, r, i, step)
+		assertStepKeys(t, i, step, got)
 		if len(got) > 0 {
-			if step.wantRev != "" && got[0].Vars["revision"] != step.wantRev {
-				t.Errorf("step %d revision = %q, want %q", i, got[0].Vars["revision"], step.wantRev)
-			}
-			if step.wantImgs != "" && got[0].Vars["images"] != step.wantImgs {
-				t.Errorf("step %d images = %q, want %q", i, got[0].Vars["images"], step.wantImgs)
-			}
-			if step.wantTO != "" && got[0].Vars["timeout"] != step.wantTO {
-				t.Errorf("step %d timeout = %q, want %q", i, got[0].Vars["timeout"], step.wantTO)
-			}
+			assertStepVars(t, i, step, got[0])
 		}
+	}
+}
+
+// runReducerStep feeds one apply or sweep step to the reducer and returns the messages it emitted.
+func runReducerStep(t *testing.T, r *DeploymentReducer, i int, step reducerStep) []Message {
+	t.Helper()
+	switch step.kind {
+	case "apply":
+		return r.Apply(step.ev, step.at)
+	case "sweep":
+		return r.Sweep(step.at)
+	default:
+		t.Fatalf("step %d: unknown kind %q", i, step.kind)
+		return nil
+	}
+}
+
+// assertStepKeys checks the emitted message count and keys, in order, against the step.
+func assertStepKeys(t *testing.T, i int, step reducerStep, got []Message) {
+	t.Helper()
+	if len(got) != len(step.wantKeys) {
+		t.Fatalf("step %d (%s at %s): got %d messages (%v), want %d (%v)",
+			i, step.kind, step.at.Format(time.TimeOnly), len(got), got, len(step.wantKeys), step.wantKeys)
+	}
+	for j, wantKey := range step.wantKeys {
+		if got[j].Key != wantKey {
+			t.Errorf("step %d msg[%d].Key = %q, want %q", i, j, got[j].Key, wantKey)
+		}
+	}
+}
+
+// assertStepVars checks revision, images and timeout on the first emitted message when the step sets them.
+func assertStepVars(t *testing.T, i int, step reducerStep, first Message) {
+	t.Helper()
+	if step.wantRev != "" && first.Vars["revision"] != step.wantRev {
+		t.Errorf("step %d revision = %q, want %q", i, first.Vars["revision"], step.wantRev)
+	}
+	if step.wantImgs != "" && first.Vars["images"] != step.wantImgs {
+		t.Errorf("step %d images = %q, want %q", i, first.Vars["images"], step.wantImgs)
+	}
+	if step.wantTO != "" && first.Vars["timeout"] != step.wantTO {
+		t.Errorf("step %d timeout = %q, want %q", i, first.Vars["timeout"], step.wantTO)
 	}
 }
 

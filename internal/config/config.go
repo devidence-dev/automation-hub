@@ -503,24 +503,17 @@ func Load() (*Config, error) {
 	return loadFrom(defaultConfigPaths)
 }
 
-func loadFrom(configPaths []string) (*Config, error) {
-	viper.SetConfigName("config")
-	viper.SetConfigType("yaml")
-	for _, path := range configPaths {
-		viper.AddConfigPath(path)
-	}
+// envBindings are the keys that also read an AUTOMATION_ environment variable, even when absent from the file.
+var envBindings = []string{
+	"github.token",
+	"telegram.bot_token",
+	"workflow_bot.bot_token",
+	"email_routing_sync.lldap.password",
+	"email_routing_sync.cloudflare.api_token",
+}
 
-	// Environment variables override
-	viper.AutomaticEnv()
-	viper.SetEnvPrefix("AUTOMATION")
-	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	_ = viper.BindEnv("github.token")
-	_ = viper.BindEnv("telegram.bot_token")
-	_ = viper.BindEnv("workflow_bot.bot_token")
-	_ = viper.BindEnv("email_routing_sync.lldap.password")
-	_ = viper.BindEnv("email_routing_sync.cloudflare.api_token")
-	setBotDefaults()
-	setHTTPDefaults()
+func loadFrom(configPaths []string) (*Config, error) {
+	setupViper(configPaths)
 
 	if err := viper.ReadInConfig(); err != nil {
 		return nil, err
@@ -537,47 +530,76 @@ func loadFrom(configPaths []string) (*Config, error) {
 	if err := resolve(&config); err != nil {
 		return nil, err
 	}
-	if err := validateBotCommands(config.Workflows, config.Restarts, config.Jobs, config.DeploymentMenu); err != nil {
+	if err := validateBotSections(&config); err != nil {
 		return nil, err
 	}
-	if err := validateSchedules(config.Workflows, config.Jobs); err != nil {
-		return nil, err
-	}
-	if err := validateJobs(config.Jobs); err != nil {
-		return nil, err
-	}
-	if err := validateAllowedNamespaces(config.Kubernetes.AllowedNamespaces, config.DeploymentWatch != nil || config.DeploymentMenu != nil); err != nil {
-		return nil, err
-	}
-	if err := validateDeploymentWatch(config.DeploymentWatch); err != nil {
-		return nil, err
-	}
-	if err := validateDeploymentMenu(config.DeploymentMenu); err != nil {
-		return nil, err
-	}
-	if err := validateDependencyReport(config.DependencyReport); err != nil {
-		return nil, err
-	}
-	if err := validateEmailRoutingSync(config.EmailRoutingSync); err != nil {
-		return nil, err
-	}
-	if err := validateGitHubWebURL(config.GitHub.WebURL); err != nil {
-		return nil, err
-	}
-	if err := validateRestartReady(config.RestartReady); err != nil {
-		return nil, err
-	}
-	if err := validateHTTPSettings(&config); err != nil {
-		return nil, err
-	}
-	if err := validateEmail(config.Email); err != nil {
-		return nil, err
-	}
-	if err := validateHooks(config.Hook); err != nil {
+	if err := validateServiceSections(&config); err != nil {
 		return nil, err
 	}
 
 	return &config, nil
+}
+
+// setupViper registers the config search paths, the environment overrides and the defaults.
+func setupViper(configPaths []string) {
+	viper.SetConfigName("config")
+	viper.SetConfigType("yaml")
+	for _, path := range configPaths {
+		viper.AddConfigPath(path)
+	}
+
+	// Environment variables override
+	viper.AutomaticEnv()
+	viper.SetEnvPrefix("AUTOMATION")
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	for _, key := range envBindings {
+		_ = viper.BindEnv(key)
+	}
+	setBotDefaults()
+	setHTTPDefaults()
+}
+
+// validateBotSections checks the bot command namespace, schedules, jobs, the Kubernetes allowlist and the deployment sections.
+func validateBotSections(config *Config) error {
+	if err := validateBotCommands(config.Workflows, config.Restarts, config.Jobs, config.DeploymentMenu); err != nil {
+		return err
+	}
+	if err := validateSchedules(config.Workflows, config.Jobs); err != nil {
+		return err
+	}
+	if err := validateJobs(config.Jobs); err != nil {
+		return err
+	}
+	if err := validateAllowedNamespaces(config.Kubernetes.AllowedNamespaces, config.DeploymentWatch != nil || config.DeploymentMenu != nil); err != nil {
+		return err
+	}
+	if err := validateDeploymentWatch(config.DeploymentWatch); err != nil {
+		return err
+	}
+	return validateDeploymentMenu(config.DeploymentMenu)
+}
+
+// validateServiceSections checks the dependency report, email, GitHub, restart readiness, HTTP settings and hooks.
+func validateServiceSections(config *Config) error {
+	if err := validateDependencyReport(config.DependencyReport); err != nil {
+		return err
+	}
+	if err := validateEmailRoutingSync(config.EmailRoutingSync); err != nil {
+		return err
+	}
+	if err := validateGitHubWebURL(config.GitHub.WebURL); err != nil {
+		return err
+	}
+	if err := validateRestartReady(config.RestartReady); err != nil {
+		return err
+	}
+	if err := validateHTTPSettings(config); err != nil {
+		return err
+	}
+	if err := validateEmail(config.Email); err != nil {
+		return err
+	}
+	return validateHooks(config.Hook)
 }
 
 // setHTTPDefaults registers the defaults of the HTTP keys with viper, so an absent key decodes to them.
@@ -868,39 +890,53 @@ func loadLocation(name string) (*time.Location, error) {
 // and rejects duplicates across workflows, restarts, jobs AND deployment_menu together, since all
 // are registered on the same bot and share one command namespace.
 func validateBotCommands(workflows []WorkflowCommandConfig, restarts []RestartCommandConfig, jobs []JobCommandConfig, menu *DeploymentMenuConfig) error {
-	seen := make(map[string]struct{}, len(workflows)+len(restarts)+len(jobs)+1)
-	check := func(command string) error {
-		if !telegramCommandPattern.MatchString(command) {
-			return fmt.Errorf("invalid bot command %q: must match %s", command, telegramCommandPattern.String())
-		}
-		if _, exists := seen[command]; exists {
-			return fmt.Errorf("duplicate bot command %q", command)
-		}
-		seen[command] = struct{}{}
-		return nil
-	}
-	for _, workflow := range workflows {
-		if err := check(workflow.Command); err != nil {
+	commands := botCommandNames(workflows, restarts, jobs)
+	seen := make(map[string]struct{}, len(commands)+1)
+	for _, command := range commands {
+		if err := checkBotCommand(command, seen); err != nil {
 			return err
 		}
+	}
+	return validateDeploymentMenuCommand(menu, seen)
+}
+
+// botCommandNames lists the command of every workflow, restart and job, in that order.
+func botCommandNames(workflows []WorkflowCommandConfig, restarts []RestartCommandConfig, jobs []JobCommandConfig) []string {
+	names := make([]string, 0, len(workflows)+len(restarts)+len(jobs))
+	for _, workflow := range workflows {
+		names = append(names, workflow.Command)
 	}
 	for _, restart := range restarts {
-		if err := check(restart.Command); err != nil {
-			return err
-		}
+		names = append(names, restart.Command)
 	}
 	for _, job := range jobs {
-		if err := check(job.Command); err != nil {
-			return err
-		}
+		names = append(names, job.Command)
 	}
-	if menu != nil {
-		if !telegramCommandPattern.MatchString(menu.Command) {
-			return fmt.Errorf("deployment_menu.command %q is invalid: must match %s", menu.Command, telegramCommandPattern.String())
-		}
-		if _, exists := seen[menu.Command]; exists {
-			return fmt.Errorf("deployment_menu.command %q duplicates another bot command", menu.Command)
-		}
+	return names
+}
+
+// checkBotCommand rejects a command that breaks Telegram's format or is already in seen, then records it.
+func checkBotCommand(command string, seen map[string]struct{}) error {
+	if !telegramCommandPattern.MatchString(command) {
+		return fmt.Errorf("invalid bot command %q: must match %s", command, telegramCommandPattern.String())
+	}
+	if _, exists := seen[command]; exists {
+		return fmt.Errorf("duplicate bot command %q", command)
+	}
+	seen[command] = struct{}{}
+	return nil
+}
+
+// validateDeploymentMenuCommand checks the deployment_menu command against seen, with its own messages.
+func validateDeploymentMenuCommand(menu *DeploymentMenuConfig, seen map[string]struct{}) error {
+	if menu == nil {
+		return nil
+	}
+	if !telegramCommandPattern.MatchString(menu.Command) {
+		return fmt.Errorf("deployment_menu.command %q is invalid: must match %s", menu.Command, telegramCommandPattern.String())
+	}
+	if _, exists := seen[menu.Command]; exists {
+		return fmt.Errorf("deployment_menu.command %q duplicates another bot command", menu.Command)
 	}
 	return nil
 }

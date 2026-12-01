@@ -13,18 +13,21 @@ import (
 	"go.uber.org/zap"
 )
 
+// watchTestCase is one WatchDeployments scenario: the stream the fake API serves and what the watch must report.
+type watchTestCase struct {
+	name        string
+	rv          string
+	maxBytes    int64
+	status      int
+	stream      string
+	wantTypes   []WatchEventType
+	wantRVs     []string
+	wantErrIs   error
+	wantErrText string
+}
+
 func TestWatchDeployments(t *testing.T) {
-	tests := []struct {
-		name        string
-		rv          string
-		maxBytes    int64
-		status      int
-		stream      string
-		wantTypes   []WatchEventType
-		wantRVs     []string
-		wantErrIs   error
-		wantErrText string
-	}{
+	tests := []watchTestCase{
 		{
 			name:   "normal events ADDED, MODIFIED, DELETED",
 			rv:     "104200",
@@ -85,29 +88,7 @@ func TestWatchDeployments(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet {
-					t.Errorf("method = %s, want GET", r.Method)
-				}
-				if r.URL.Path != deploymentsPath {
-					t.Errorf("path = %s, want %s", r.URL.Path, deploymentsPath)
-				}
-				if r.Header.Get("Authorization") != "Bearer test-token" {
-					t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
-				}
-				q := r.URL.Query()
-				if q.Get("watch") != "true" {
-					t.Errorf("watch query = %q, want true", q.Get("watch"))
-				}
-				if q.Get("resourceVersion") != tt.rv {
-					t.Errorf("resourceVersion query = %q, want %q", q.Get("resourceVersion"), tt.rv)
-				}
-				if q.Has("timeoutSeconds") {
-					t.Errorf("unexpected timeoutSeconds query param: %s", r.URL.RawQuery)
-				}
-				w.WriteHeader(tt.status)
-				_, _ = io.WriteString(w, tt.stream)
-			}))
+			server := newWatchServer(t, tt)
 			defer server.Close()
 
 			client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
@@ -115,34 +96,85 @@ func TestWatchDeployments(t *testing.T) {
 				client.maxBytes = tt.maxBytes
 			}
 
-			var gotTypes []WatchEventType
-			var gotRVs []string
-			err := client.WatchDeployments(context.Background(), tt.rv, func(ev WatchEvent[Deployment]) {
-				gotTypes = append(gotTypes, ev.Type)
-				gotRVs = append(gotRVs, ev.ResourceVersion)
-			})
-
-			if tt.wantErrIs != nil {
-				if !errors.Is(err, tt.wantErrIs) {
-					t.Fatalf("WatchDeployments() error = %v, want errors.Is(%v)", err, tt.wantErrIs)
-				}
-			}
-			if tt.wantErrText != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErrText) {
-					t.Fatalf("WatchDeployments() error = %v, want substring %q", err, tt.wantErrText)
-				}
-			}
-			if tt.wantErrIs == nil && tt.wantErrText == "" && err != nil {
-				t.Fatalf("WatchDeployments() error = %v, want nil", err)
-			}
-			if len(gotTypes) != len(tt.wantTypes) {
-				t.Fatalf("event types = %v, want %v", gotTypes, tt.wantTypes)
-			}
-			for i := range tt.wantTypes {
-				if gotTypes[i] != tt.wantTypes[i] || gotRVs[i] != tt.wantRVs[i] {
-					t.Errorf("event[%d] = (%s, rv=%s), want (%s, rv=%s)", i, gotTypes[i], gotRVs[i], tt.wantTypes[i], tt.wantRVs[i])
-				}
-			}
+			gotTypes, gotRVs, err := collectWatchEvents(client, tt.rv)
+			assertWatchError(t, err, tt)
+			assertWatchEvents(t, tt, gotTypes, gotRVs)
 		})
+	}
+}
+
+// newWatchServer serves tt.stream with tt.status and checks each request against the watch contract.
+func newWatchServer(t *testing.T, tt watchTestCase) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkWatchRequest(t, r, tt.rv)
+		w.WriteHeader(tt.status)
+		_, _ = io.WriteString(w, tt.stream)
+	}))
+}
+
+// checkWatchRequest asserts the method, path, auth header and query of a watch request.
+func checkWatchRequest(t *testing.T, r *http.Request, rv string) {
+	t.Helper()
+	if r.Method != http.MethodGet {
+		t.Errorf("method = %s, want GET", r.Method)
+	}
+	if r.URL.Path != deploymentsPath {
+		t.Errorf("path = %s, want %s", r.URL.Path, deploymentsPath)
+	}
+	if r.Header.Get("Authorization") != "Bearer test-token" {
+		t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+	}
+	q := r.URL.Query()
+	if q.Get("watch") != "true" {
+		t.Errorf("watch query = %q, want true", q.Get("watch"))
+	}
+	if q.Get("resourceVersion") != rv {
+		t.Errorf("resourceVersion query = %q, want %q", q.Get("resourceVersion"), rv)
+	}
+	if q.Has("timeoutSeconds") {
+		t.Errorf("unexpected timeoutSeconds query param: %s", r.URL.RawQuery)
+	}
+}
+
+// collectWatchEvents runs WatchDeployments and records each event's type and resourceVersion.
+func collectWatchEvents(client *Client, rv string) ([]WatchEventType, []string, error) {
+	var gotTypes []WatchEventType
+	var gotRVs []string
+	err := client.WatchDeployments(context.Background(), rv, func(ev WatchEvent[Deployment]) {
+		gotTypes = append(gotTypes, ev.Type)
+		gotRVs = append(gotRVs, ev.ResourceVersion)
+	})
+	return gotTypes, gotRVs, err
+}
+
+// assertWatchError checks err against the expected sentinel, message substring, or nil.
+func assertWatchError(t *testing.T, err error, tt watchTestCase) {
+	t.Helper()
+	if tt.wantErrIs != nil {
+		if !errors.Is(err, tt.wantErrIs) {
+			t.Fatalf("WatchDeployments() error = %v, want errors.Is(%v)", err, tt.wantErrIs)
+		}
+	}
+	if tt.wantErrText != "" {
+		if err == nil || !strings.Contains(err.Error(), tt.wantErrText) {
+			t.Fatalf("WatchDeployments() error = %v, want substring %q", err, tt.wantErrText)
+		}
+	}
+	if tt.wantErrIs == nil && tt.wantErrText == "" && err != nil {
+		t.Fatalf("WatchDeployments() error = %v, want nil", err)
+	}
+}
+
+// assertWatchEvents checks the received event types and resourceVersions against the table.
+func assertWatchEvents(t *testing.T, tt watchTestCase, gotTypes []WatchEventType, gotRVs []string) {
+	t.Helper()
+	if len(gotTypes) != len(tt.wantTypes) {
+		t.Fatalf("event types = %v, want %v", gotTypes, tt.wantTypes)
+	}
+	for i := range tt.wantTypes {
+		if gotTypes[i] != tt.wantTypes[i] || gotRVs[i] != tt.wantRVs[i] {
+			t.Errorf("event[%d] = (%s, rv=%s), want (%s, rv=%s)", i, gotTypes[i], gotRVs[i], tt.wantTypes[i], tt.wantRVs[i])
+		}
 	}
 }

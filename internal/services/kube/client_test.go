@@ -439,6 +439,17 @@ func TestJobNameUsesInjectedClock(t *testing.T) {
 	}
 }
 
+// listDeploymentsCase is one ListDeployments scenario: the reply the fake API serves and what the list must decode to.
+type listDeploymentsCase struct {
+	name      string
+	status    int
+	body      string
+	maxBytes  int64
+	wantRV    string
+	wantItems []Deployment
+	wantErr   string
+}
+
 func TestListDeployments(t *testing.T) {
 	const listBody = `{
 	  "metadata": {"resourceVersion": "104233"},
@@ -500,15 +511,7 @@ func TestListDeployments(t *testing.T) {
 	  ]
 	}`
 
-	tests := []struct {
-		name      string
-		status    int
-		body      string
-		maxBytes  int64
-		wantRV    string
-		wantItems []Deployment
-		wantErr   string
-	}{
+	tests := []listDeploymentsCase{
 		{
 			name:   "decodes items, resourceVersion, conditions, revision annotation, and images",
 			status: http.StatusOK,
@@ -567,19 +570,7 @@ func TestListDeployments(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet {
-					t.Errorf("method = %s, want GET", r.Method)
-				}
-				if r.URL.Path != deploymentsPath {
-					t.Errorf("path = %s, want %s", r.URL.Path, deploymentsPath)
-				}
-				if r.Header.Get("Authorization") != "Bearer test-token" {
-					t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
-				}
-				w.WriteHeader(tt.status)
-				_, _ = io.WriteString(w, tt.body)
-			}))
+			server := newListDeploymentsServer(t, tt)
 			defer server.Close()
 
 			client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
@@ -588,27 +579,57 @@ func TestListDeployments(t *testing.T) {
 			}
 			got, rv, err := client.ListDeployments(context.Background())
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("ListDeployments() error = %v, want substring %q", err, tt.wantErr)
-				}
+				assertListDeploymentsError(t, err, tt.wantErr)
 				return
 			}
 			if err != nil {
 				t.Fatalf("ListDeployments() error = %v", err)
 			}
-			if rv != tt.wantRV {
-				t.Errorf("resourceVersion = %q, want %q", rv, tt.wantRV)
-			}
-			if !reflect.DeepEqual(got, tt.wantItems) {
-				t.Errorf("items =\n%+v\nwant\n%+v", got, tt.wantItems)
-			}
-			if !got[0].RolloutComplete() {
-				t.Errorf("got[0].RolloutComplete() = false, want true")
-			}
-			if got[1].RolloutComplete() {
-				t.Errorf("got[1].RolloutComplete() = true, want false")
-			}
+			assertListDeploymentsResult(t, tt, got, rv)
 		})
+	}
+}
+
+// newListDeploymentsServer serves tt.body with tt.status and checks the request is an authorized GET of the deployments path.
+func newListDeploymentsServer(t *testing.T, tt listDeploymentsCase) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
+		if r.URL.Path != deploymentsPath {
+			t.Errorf("path = %s, want %s", r.URL.Path, deploymentsPath)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(tt.status)
+		_, _ = io.WriteString(w, tt.body)
+	}))
+}
+
+// assertListDeploymentsError checks err is set and names wantErr.
+func assertListDeploymentsError(t *testing.T, err error, wantErr string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("ListDeployments() error = %v, want substring %q", err, wantErr)
+	}
+}
+
+// assertListDeploymentsResult checks the resourceVersion, the decoded items and the rollout state of each item.
+func assertListDeploymentsResult(t *testing.T, tt listDeploymentsCase, got []Deployment, rv string) {
+	t.Helper()
+	if rv != tt.wantRV {
+		t.Errorf("resourceVersion = %q, want %q", rv, tt.wantRV)
+	}
+	if !reflect.DeepEqual(got, tt.wantItems) {
+		t.Errorf("items =\n%+v\nwant\n%+v", got, tt.wantItems)
+	}
+	if !got[0].RolloutComplete() {
+		t.Errorf("got[0].RolloutComplete() = false, want true")
+	}
+	if got[1].RolloutComplete() {
+		t.Errorf("got[1].RolloutComplete() = true, want false")
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -74,12 +75,12 @@ func newInClusterClient(saDir string, logger *zap.Logger, settings httpx.Setting
 		return nil, fmt.Errorf("not running inside a Kubernetes pod: KUBERNETES_SERVICE_HOST/PORT not set")
 	}
 
-	token, err := os.ReadFile(saDir + "/token")
+	token, err := os.ReadFile(filepath.Join(filepath.Clean(saDir), "token"))
 	if err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 
-	caCert, err := os.ReadFile(saDir + "/ca.crt")
+	caCert, err := os.ReadFile(filepath.Join(filepath.Clean(saDir), "ca.crt"))
 	if err != nil {
 		return nil, fmt.Errorf("read service account CA certificate: %w", err)
 	}

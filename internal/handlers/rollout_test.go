@@ -36,15 +36,17 @@ func (r *recordingRestarter) WaitForRollout(_ context.Context, _, _ string, _ ti
 	return r.rolloutErr
 }
 
+type rolloutCase struct {
+	name         string
+	restartErr   error
+	rolloutErr   error
+	ready        config.RestartReadyConfig
+	wantMessages []string
+	wantRollouts int32
+}
+
 func TestRolloutRunnerStart(t *testing.T) {
-	tests := []struct {
-		name         string
-		restartErr   error
-		rolloutErr   error
-		ready        config.RestartReadyConfig
-		wantMessages []string
-		wantRollouts int32
-	}{
+	tests := []rolloutCase{
 		{
 			name:         "restart error replies restart_failed and starts no wait",
 			restartErr:   errors.New("status 403 Forbidden"),
@@ -75,35 +77,49 @@ func TestRolloutRunnerStart(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			restarter := &recordingRestarter{restartErr: tt.restartErr, rolloutErr: tt.rolloutErr}
-			messenger := &fakeMessenger{}
-			runner := newRolloutRunner(BotHandlerDeps{
-				KubeClient:     restarter,
-				TelegramClient: messenger,
-				RestartReady:   tt.ready,
-				Logger:         zap.NewNop(),
-			})
-
-			runner.Start(context.Background(), "123", "infrastructure", "github-runner")
-
-			got := waitForMessageCount(t, messenger, len(tt.wantMessages), time.Second)
-			if len(got) != len(tt.wantMessages) {
-				t.Fatalf("messages = %#v, want %d", got, len(tt.wantMessages))
-			}
-			for i, want := range tt.wantMessages {
-				if !strings.Contains(got[i], want) {
-					t.Errorf("message[%d] = %q, want it to contain %q", i, got[i], want)
-				}
-			}
-			if calls := atomic.LoadInt32(&restarter.rolloutCnt); calls != tt.wantRollouts {
-				t.Errorf("rollout wait calls = %d, want %d", calls, tt.wantRollouts)
-			}
-			restarter.mu.Lock()
-			ns, dp := restarter.restartedNS, restarter.restartedDp
-			restarter.mu.Unlock()
-			if ns != "infrastructure" || dp != "github-runner" {
-				t.Errorf("RestartDeployment called with %s/%s, want infrastructure/github-runner", ns, dp)
-			}
+			runRolloutCase(t, tt)
 		})
+	}
+}
+
+func runRolloutCase(t *testing.T, tt rolloutCase) {
+	restarter := &recordingRestarter{restartErr: tt.restartErr, rolloutErr: tt.rolloutErr}
+	messenger := &fakeMessenger{}
+	runner := newRolloutRunner(BotHandlerDeps{
+		KubeClient:     restarter,
+		TelegramClient: messenger,
+		RestartReady:   tt.ready,
+		Logger:         zap.NewNop(),
+	})
+
+	runner.Start(context.Background(), "123", "infrastructure", "github-runner")
+
+	assertRolloutMessages(t, messenger, tt.wantMessages)
+	assertRolloutCalls(t, restarter, tt.wantRollouts)
+}
+
+func assertRolloutMessages(t *testing.T, messenger *fakeMessenger, want []string) {
+	t.Helper()
+	got := waitForMessageCount(t, messenger, len(want), time.Second)
+	if len(got) != len(want) {
+		t.Fatalf("messages = %#v, want %d", got, len(want))
+	}
+	for i, w := range want {
+		if !strings.Contains(got[i], w) {
+			t.Errorf("message[%d] = %q, want it to contain %q", i, got[i], w)
+		}
+	}
+}
+
+func assertRolloutCalls(t *testing.T, restarter *recordingRestarter, wantRollouts int32) {
+	t.Helper()
+	if calls := atomic.LoadInt32(&restarter.rolloutCnt); calls != wantRollouts {
+		t.Errorf("rollout wait calls = %d, want %d", calls, wantRollouts)
+	}
+	restarter.mu.Lock()
+	ns, dp := restarter.restartedNS, restarter.restartedDp
+	restarter.mu.Unlock()
+	if ns != "infrastructure" || dp != "github-runner" {
+		t.Errorf("RestartDeployment called with %s/%s, want infrastructure/github-runner", ns, dp)
 	}
 }

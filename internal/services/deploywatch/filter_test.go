@@ -31,6 +31,15 @@ func (s *stubEventSource) Watch(_ context.Context, _ string, handle func(Event[k
 	return s.watchErr
 }
 
+// filterCase is one Filter scenario: the namespace allowlist plus the expected List and Watch results.
+type filterCase struct {
+	name            string
+	allowed         []string
+	wantListNames   []string
+	wantWatchNames  []string
+	wantBookmarkRVs []string
+}
+
 func TestFilterKeepsAllowedNamespaces(t *testing.T) {
 	allItems := []kube.Deployment{
 		{Namespace: "internal-apps", Name: "automation-hub"},
@@ -46,13 +55,7 @@ func TestFilterKeepsAllowedNamespaces(t *testing.T) {
 		{Type: EventDeleted, ResourceVersion: "14", Object: kube.Deployment{Namespace: "infrastructure", Name: "github-runner"}},
 	}
 
-	tests := []struct {
-		name            string
-		allowed         []string
-		wantListNames   []string
-		wantWatchNames  []string
-		wantBookmarkRVs []string
-	}{
+	tests := []filterCase{
 		{
 			name:            "keeps allowed namespaces and drops others",
 			allowed:         []string{"internal-apps", "infrastructure"},
@@ -78,47 +81,65 @@ func TestFilterKeepsAllowedNamespaces(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			inner := &stubEventSource{
-				listItems: allItems,
-				listRV:    "100",
-				events:    allEvents,
-			}
-			filtered := NewFilter(inner, tt.allowed, func(d kube.Deployment) string { return d.Namespace })
-
-			gotItems, rv, err := filtered.List(context.Background())
-			if err != nil {
-				t.Fatalf("List() error = %v", err)
-			}
-			if rv != "100" {
-				t.Errorf("List() rv = %q, want %q", rv, "100")
-			}
-			gotList := make([]string, 0, len(gotItems))
-			for _, d := range gotItems {
-				gotList = append(gotList, d.Namespace+"/"+d.Name)
-			}
-			if !slices.Equal(gotList, tt.wantListNames) {
-				t.Errorf("List() = %v, want %v", gotList, tt.wantListNames)
-			}
-
-			gotWatch := make([]string, 0)
-			gotBookmarks := make([]string, 0)
-			err = filtered.Watch(context.Background(), rv, func(ev Event[kube.Deployment]) {
-				if ev.Type == EventBookmark {
-					gotBookmarks = append(gotBookmarks, ev.ResourceVersion)
-					return
-				}
-				gotWatch = append(gotWatch, ev.Object.Namespace+"/"+ev.Object.Name)
-			})
-			if err != nil {
-				t.Fatalf("Watch() error = %v", err)
-			}
-			if !slices.Equal(gotWatch, tt.wantWatchNames) {
-				t.Errorf("Watch() objects = %v, want %v", gotWatch, tt.wantWatchNames)
-			}
-			if !slices.Equal(gotBookmarks, tt.wantBookmarkRVs) {
-				t.Errorf("Watch() bookmarks = %v, want %v", gotBookmarks, tt.wantBookmarkRVs)
-			}
+			runFilterCase(t, tt, allItems, allEvents)
 		})
+	}
+}
+
+// runFilterCase wraps the fixtures in a Filter and checks its List, then its Watch objects and bookmarks.
+func runFilterCase(t *testing.T, tt filterCase, allItems []kube.Deployment, allEvents []Event[kube.Deployment]) {
+	t.Helper()
+	inner := &stubEventSource{
+		listItems: allItems,
+		listRV:    "100",
+		events:    allEvents,
+	}
+	filtered := NewFilter(inner, tt.allowed, func(d kube.Deployment) string { return d.Namespace })
+
+	rv := assertFilteredList(t, filtered, tt)
+	assertFilteredWatch(t, filtered, rv, tt)
+}
+
+// assertFilteredList checks List keeps only allowlisted items and the list resourceVersion, and returns that resourceVersion.
+func assertFilteredList(t *testing.T, filtered *Filter[kube.Deployment], tt filterCase) string {
+	t.Helper()
+	gotItems, rv, err := filtered.List(context.Background())
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if rv != "100" {
+		t.Errorf("List() rv = %q, want %q", rv, "100")
+	}
+	gotList := make([]string, 0, len(gotItems))
+	for _, d := range gotItems {
+		gotList = append(gotList, d.Namespace+"/"+d.Name)
+	}
+	if !slices.Equal(gotList, tt.wantListNames) {
+		t.Errorf("List() = %v, want %v", gotList, tt.wantListNames)
+	}
+	return rv
+}
+
+// assertFilteredWatch checks Watch forwards allowlisted objects and every bookmark.
+func assertFilteredWatch(t *testing.T, filtered *Filter[kube.Deployment], rv string, tt filterCase) {
+	t.Helper()
+	gotWatch := make([]string, 0)
+	gotBookmarks := make([]string, 0)
+	err := filtered.Watch(context.Background(), rv, func(ev Event[kube.Deployment]) {
+		if ev.Type == EventBookmark {
+			gotBookmarks = append(gotBookmarks, ev.ResourceVersion)
+			return
+		}
+		gotWatch = append(gotWatch, ev.Object.Namespace+"/"+ev.Object.Name)
+	})
+	if err != nil {
+		t.Fatalf("Watch() error = %v", err)
+	}
+	if !slices.Equal(gotWatch, tt.wantWatchNames) {
+		t.Errorf("Watch() objects = %v, want %v", gotWatch, tt.wantWatchNames)
+	}
+	if !slices.Equal(gotBookmarks, tt.wantBookmarkRVs) {
+		t.Errorf("Watch() bookmarks = %v, want %v", gotBookmarks, tt.wantBookmarkRVs)
 	}
 }
 

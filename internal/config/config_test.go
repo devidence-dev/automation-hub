@@ -452,38 +452,11 @@ func TestDeploymentConfig(t *testing.T) {
 	const validMenu = allowedNS + "deployment_menu:\n  allowed_chat_ids: [\"123456789\"]\n"
 
 	t.Run("sections omitted leave pointers nil", func(t *testing.T) {
-		cfg, err := loadYAML(t, serverOnly)
-		if err != nil {
-			t.Fatalf("Load() error = %v", err)
-		}
-		if cfg.DeploymentWatch != nil || cfg.DeploymentMenu != nil {
-			t.Errorf("DeploymentWatch=%+v DeploymentMenu=%+v, want both nil", cfg.DeploymentWatch, cfg.DeploymentMenu)
-		}
+		assertSectionsOmittedNil(t, serverOnly)
 	})
 
 	t.Run("defaults applied when keys omitted", func(t *testing.T) {
-		cfg, err := loadYAML(t, validWatch+"deployment_menu:\n  allowed_chat_ids: [\"123456789\"]\n")
-		if err != nil {
-			t.Fatalf("Load() error = %v", err)
-		}
-		if !reflect.DeepEqual(cfg.Kubernetes.AllowedNamespaces, []string{"internal-apps", "infrastructure"}) {
-			t.Errorf("AllowedNamespaces = %v", cfg.Kubernetes.AllowedNamespaces)
-		}
-		w := cfg.DeploymentWatch
-		if w == nil {
-			t.Fatal("DeploymentWatch = nil")
-		}
-		if w.Debounce != 10*time.Second || w.RolloutTimeout != 10*time.Minute || w.PollInterval != 15*time.Second ||
-			w.ReconnectBackoff.Min != time.Second || w.ReconnectBackoff.Max != time.Minute {
-			t.Errorf("DeploymentWatch defaults = %+v, want 10s/10m/15s/1s..1m", w)
-		}
-		m := cfg.DeploymentMenu
-		if m == nil {
-			t.Fatal("DeploymentMenu = nil")
-		}
-		if m.Command != "restart" || m.PageSize != 8 || m.ConfirmTimeout != 2*time.Minute {
-			t.Errorf("DeploymentMenu defaults = %+v, want restart/8/2m", m)
-		}
+		assertDefaultsApplied(t, validWatch+"deployment_menu:\n  allowed_chat_ids: [\"123456789\"]\n")
 	})
 
 	tests := []struct {
@@ -599,17 +572,62 @@ deployment_menu:
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := loadYAML(t, serverOnly+tt.yaml)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("Load() error = %v, want nil", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("Load() error = %v, want it to name %s", err, tt.wantErr)
-			}
+			assertDeploymentLoad(t, serverOnly+tt.yaml, tt.wantErr)
 		})
+	}
+}
+
+// assertSectionsOmittedNil loads content and checks that deployment_watch and deployment_menu stay nil.
+func assertSectionsOmittedNil(t *testing.T, content string) {
+	t.Helper()
+	cfg, err := loadYAML(t, content)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeploymentWatch != nil || cfg.DeploymentMenu != nil {
+		t.Errorf("DeploymentWatch=%+v DeploymentMenu=%+v, want both nil", cfg.DeploymentWatch, cfg.DeploymentMenu)
+	}
+}
+
+// assertDefaultsApplied loads content and checks the allowlist and the defaults that fill omitted keys.
+func assertDefaultsApplied(t *testing.T, content string) {
+	t.Helper()
+	cfg, err := loadYAML(t, content)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Kubernetes.AllowedNamespaces, []string{"internal-apps", "infrastructure"}) {
+		t.Errorf("AllowedNamespaces = %v", cfg.Kubernetes.AllowedNamespaces)
+	}
+	w := cfg.DeploymentWatch
+	if w == nil {
+		t.Fatal("DeploymentWatch = nil")
+	}
+	if w.Debounce != 10*time.Second || w.RolloutTimeout != 10*time.Minute || w.PollInterval != 15*time.Second ||
+		w.ReconnectBackoff.Min != time.Second || w.ReconnectBackoff.Max != time.Minute {
+		t.Errorf("DeploymentWatch defaults = %+v, want 10s/10m/15s/1s..1m", w)
+	}
+	m := cfg.DeploymentMenu
+	if m == nil {
+		t.Fatal("DeploymentMenu = nil")
+	}
+	if m.Command != "restart" || m.PageSize != 8 || m.ConfirmTimeout != 2*time.Minute {
+		t.Errorf("DeploymentMenu defaults = %+v, want restart/8/2m", m)
+	}
+}
+
+// assertDeploymentLoad loads content and checks that it fails naming wantErr, or loads cleanly when wantErr is empty.
+func assertDeploymentLoad(t *testing.T, content, wantErr string) {
+	t.Helper()
+	_, err := loadYAML(t, content)
+	if wantErr == "" {
+		if err != nil {
+			t.Fatalf("Load() error = %v, want nil", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("Load() error = %v, want it to name %s", err, wantErr)
 	}
 }
 

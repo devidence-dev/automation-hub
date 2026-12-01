@@ -370,14 +370,16 @@ func TestRegisterCommandsOrder(t *testing.T) {
 	}
 }
 
+type menuTokenCase struct {
+	name           string
+	cfg            *config.Config
+	wantErr        bool
+	wantErrContain string
+	wantNeedsKube  bool
+}
+
 func TestMenuRequiresWorkflowBotToken(t *testing.T) {
-	tests := []struct {
-		name           string
-		cfg            *config.Config
-		wantErr        bool
-		wantErrContain string
-		wantNeedsKube  bool
-	}{
+	tests := []menuTokenCase{
 		{
 			name:          "no commands returns nil without token",
 			cfg:           &config.Config{},
@@ -401,29 +403,42 @@ func TestMenuRequiresWorkflowBotToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := needsKubeClient(tt.cfg); got != tt.wantNeedsKube {
-				t.Errorf("needsKubeClient() = %v, want %v", got, tt.wantNeedsKube)
-			}
-			client, handler, err := setupWorkflowBot(tt.cfg, &fakeAdder{}, zap.NewNop())
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("setupWorkflowBot() error = nil, want error containing %q", tt.wantErrContain)
-				}
-				if !strings.Contains(err.Error(), tt.wantErrContain) {
-					t.Errorf("setupWorkflowBot() error = %q, want it to contain %q", err.Error(), tt.wantErrContain)
-				}
-				if client != nil || handler != nil {
-					t.Errorf("expected nil client and handler on error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("setupWorkflowBot() unexpected error = %v", err)
-			}
-			if client != nil || handler != nil {
-				t.Errorf("expected nil client and handler when no commands configured")
-			}
+			runMenuTokenCase(t, tt)
 		})
+	}
+}
+
+func runMenuTokenCase(t *testing.T, tt menuTokenCase) {
+	if got := needsKubeClient(tt.cfg); got != tt.wantNeedsKube {
+		t.Errorf("needsKubeClient() = %v, want %v", got, tt.wantNeedsKube)
+	}
+	client, handler, err := setupWorkflowBot(tt.cfg, &fakeAdder{}, zap.NewNop())
+	nilBoth := client == nil && handler == nil
+	if tt.wantErr {
+		assertWorkflowBotErr(t, err, tt.wantErrContain)
+		assertNilBot(t, nilBoth, "expected nil client and handler on error")
+		return
+	}
+	if err != nil {
+		t.Fatalf("setupWorkflowBot() unexpected error = %v", err)
+	}
+	assertNilBot(t, nilBoth, "expected nil client and handler when no commands configured")
+}
+
+func assertWorkflowBotErr(t *testing.T, err error, wantContain string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("setupWorkflowBot() error = nil, want error containing %q", wantContain)
+	}
+	if !strings.Contains(err.Error(), wantContain) {
+		t.Errorf("setupWorkflowBot() error = %q, want it to contain %q", err.Error(), wantContain)
+	}
+}
+
+func assertNilBot(t *testing.T, nilBoth bool, msg string) {
+	t.Helper()
+	if !nilBoth {
+		t.Error(msg)
 	}
 }
 
@@ -506,6 +521,13 @@ func (m *captureHTMLMessenger) SendHTML(chatID, message string) error {
 	return nil
 }
 
+type deploymentWatchCase struct {
+	name        string
+	cfg         *config.Config
+	wantStarted bool
+	wantChatID  string
+}
+
 func TestSetupDeploymentWatch(t *testing.T) {
 	cat, err := messages.Load(nil)
 	if err != nil {
@@ -561,12 +583,7 @@ func TestSetupDeploymentWatch(t *testing.T) {
 		},
 	}
 
-	tests := []struct {
-		name        string
-		cfg         *config.Config
-		wantStarted bool
-		wantChatID  string
-	}{
+	tests := []deploymentWatchCase{
 		{
 			name:        "disabled when deployment_watch is absent",
 			cfg:         &config.Config{Catalog: cat},
@@ -597,50 +614,74 @@ func TestSetupDeploymentWatch(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			client := &fakeDeploymentWatchClient{items: seedItems, events: watchEvents}
-			messenger := &captureHTMLMessenger{notify: make(chan struct{}, 1)}
-
-			done := startDeploymentWatch(ctx, tt.cfg, client, messenger, zap.NewNop())
-			if !tt.wantStarted {
-				if done != nil {
-					t.Fatal("startDeploymentWatch() started a goroutine when disabled")
-				}
-				if client.listCalls.Load() != 0 || client.watchCalls.Load() != 0 {
-					t.Errorf("kube calls = (list=%d, watch=%d), want (0, 0)", client.listCalls.Load(), client.watchCalls.Load())
-				}
-				return
-			}
-			if done == nil {
-				t.Fatal("startDeploymentWatch() returned nil when deployment_watch is configured")
-			}
-
-			select {
-			case <-messenger.notify:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for watch notification")
-			}
-
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				t.Fatal("watcher goroutine did not stop after context cancellation")
-			}
-
-			if client.listCalls.Load() != 1 || client.watchCalls.Load() != 1 {
-				t.Errorf("kube calls = (list=%d, watch=%d), want (1, 1)", client.listCalls.Load(), client.watchCalls.Load())
-			}
-			messenger.mu.Lock()
-			defer messenger.mu.Unlock()
-			if len(messenger.chatIDs) != 1 || messenger.chatIDs[0] != tt.wantChatID {
-				t.Errorf("notified chats = %v, want [%s]", messenger.chatIDs, tt.wantChatID)
-			}
-			if !strings.Contains(messenger.texts[0], "internal-apps/automation-hub") {
-				t.Errorf("message = %q, want internal-apps/automation-hub", messenger.texts[0])
-			}
+			runDeploymentWatchCase(t, tt, seedItems, watchEvents)
 		})
+	}
+}
+
+func runDeploymentWatchCase(t *testing.T, tt deploymentWatchCase, seed []kube.Deployment, events []kube.WatchEvent[kube.Deployment]) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := &fakeDeploymentWatchClient{items: seed, events: events}
+	messenger := &captureHTMLMessenger{notify: make(chan struct{}, 1)}
+
+	done := startDeploymentWatch(ctx, tt.cfg, client, messenger, zap.NewNop())
+	if !tt.wantStarted {
+		if done != nil {
+			t.Fatal("startDeploymentWatch() started a goroutine when disabled")
+		}
+		if client.listCalls.Load() != 0 || client.watchCalls.Load() != 0 {
+			t.Errorf("kube calls = (list=%d, watch=%d), want (0, 0)", client.listCalls.Load(), client.watchCalls.Load())
+		}
+		return
+	}
+	if done == nil {
+		t.Fatal("startDeploymentWatch() returned nil when deployment_watch is configured")
+	}
+
+	awaitWatchNotification(t, messenger)
+
+	cancel()
+	awaitWatchStopped(t, done)
+
+	assertWatchKubeCalls(t, client)
+	assertWatchNotification(t, messenger, tt.wantChatID)
+}
+
+func awaitWatchNotification(t *testing.T, messenger *captureHTMLMessenger) {
+	t.Helper()
+	select {
+	case <-messenger.notify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch notification")
+	}
+}
+
+func awaitWatchStopped(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher goroutine did not stop after context cancellation")
+	}
+}
+
+func assertWatchKubeCalls(t *testing.T, client *fakeDeploymentWatchClient) {
+	t.Helper()
+	if client.listCalls.Load() != 1 || client.watchCalls.Load() != 1 {
+		t.Errorf("kube calls = (list=%d, watch=%d), want (1, 1)", client.listCalls.Load(), client.watchCalls.Load())
+	}
+}
+
+func assertWatchNotification(t *testing.T, messenger *captureHTMLMessenger, wantChatID string) {
+	t.Helper()
+	messenger.mu.Lock()
+	defer messenger.mu.Unlock()
+	if len(messenger.chatIDs) != 1 || messenger.chatIDs[0] != wantChatID {
+		t.Errorf("notified chats = %v, want [%s]", messenger.chatIDs, wantChatID)
+	}
+	if !strings.Contains(messenger.texts[0], "internal-apps/automation-hub") {
+		t.Errorf("message = %q, want internal-apps/automation-hub", messenger.texts[0])
 	}
 }

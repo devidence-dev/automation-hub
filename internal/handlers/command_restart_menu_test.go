@@ -122,6 +122,19 @@ func assertCallbackDataBounds(t *testing.T, rows [][]telegram.CallbackButton) {
 	}
 }
 
+type menuPagesCase struct {
+	name           string
+	items          []kube.Deployment
+	allowedNS      []string
+	pageSize       int
+	listErr        error
+	wantPageCounts []int
+	wantFirstNav   []string
+	wantLastNav    []string
+	wantEmptyText  string
+	wantFailText   string
+}
+
 func TestMenuPages(t *testing.T) {
 	// 39 allowlisted deployments across two namespaces + 2 non-allowlisted deployments.
 	thirtyNine := append(makeDeployments("internal-apps", 29), makeDeployments("infrastructure", 10)...)
@@ -130,18 +143,7 @@ func TestMenuPages(t *testing.T) {
 		kube.Deployment{Namespace: "kube-system", Name: "coredns"},
 	)
 
-	tests := []struct {
-		name           string
-		items          []kube.Deployment
-		allowedNS      []string
-		pageSize       int
-		listErr        error
-		wantPageCounts []int
-		wantFirstNav   []string
-		wantLastNav    []string
-		wantEmptyText  string
-		wantFailText   string
-	}{
+	tests := []menuPagesCase{
 		{
 			name:           "39 allowlisted items at page size 8 produce 5 pages 8,8,8,8,7 and hide non-allowlisted",
 			items:          withHidden,
@@ -185,443 +187,261 @@ func TestMenuPages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lister := &fakeDeploymentLister{items: tt.items, err: tt.listErr}
-			inline := &fakeInlineMessenger{}
-			cfg := config.DeploymentMenuConfig{
-				Command:        "restart",
-				AllowedChatIDs: []string{"123456789"},
-				PageSize:       tt.pageSize,
-				ConfirmTimeout: 2 * time.Minute,
-			}
-			menu := newDeploymentMenuCommand(BotHandlerDeps{
-				DeploymentLister:  lister,
-				InlineClient:      inline,
-				AllowedNamespaces: tt.allowedNS,
-				Logger:            zap.NewNop(),
-			}, cfg)
-
-			menu.Run(context.Background(), "123456789")
-
-			if len(inline.sent) != 1 {
-				t.Fatalf("sent count = %d, want 1", len(inline.sent))
-			}
-			first := inline.sent[0]
-			if tt.wantEmptyText != "" {
-				if first.text != tt.wantEmptyText || len(first.rows) != 0 {
-					t.Errorf("empty reply = (%q, %d rows), want (%q, 0 rows)", first.text, len(first.rows), tt.wantEmptyText)
-				}
-				return
-			}
-			if tt.wantFailText != "" {
-				if first.text != tt.wantFailText || len(first.rows) != 0 {
-					t.Errorf("fail reply = (%q, %d rows), want (%q, 0 rows)", first.text, len(first.rows), tt.wantFailText)
-				}
-				return
-			}
-
-			totalPages := len(tt.wantPageCounts)
-			wantPage1Indicator := fmt.Sprintf("Page 1 of %d", totalPages)
-			if !strings.Contains(first.text, wantPage1Indicator) {
-				t.Errorf("page 1 text = %q, want it to contain %q", first.text, wantPage1Indicator)
-			}
-
-			// Verify every page through Run (page 1) and p|<n> callbacks (pages 2..N).
-			var seenLabels []string
-			for p := 1; p <= totalPages; p++ {
-				var rows [][]telegram.CallbackButton
-				var text string
-				if p == 1 {
-					rows = first.rows
-					text = first.text
-				} else {
-					before := len(inline.edits)
-					menu.HandleCallback(context.Background(), callbackQuery(fmt.Sprintf("cb-%d", p), 123456789, 10, fmt.Sprintf("p|%d", p)))
-					if len(inline.edits) != before+1 {
-						t.Fatalf("page %d edit count = %d, want %d", p, len(inline.edits), before+1)
-					}
-					edit := inline.edits[len(inline.edits)-1]
-					rows = edit.rows
-					text = edit.text
-				}
-
-				assertCallbackDataBounds(t, rows)
-				wantIndicator := fmt.Sprintf("Page %d of %d", p, totalPages)
-				if !strings.Contains(text, wantIndicator) {
-					t.Errorf("page %d text = %q, want %q", p, text, wantIndicator)
-				}
-
-				depRows := rows
-				var navRow []telegram.CallbackButton
-				if totalPages > 1 {
-					navRow = rows[len(rows)-1]
-					depRows = rows[:len(rows)-1]
-				}
-				if len(depRows) != tt.wantPageCounts[p-1] {
-					t.Errorf("page %d deployment buttons = %d, want %d", p, len(depRows), tt.wantPageCounts[p-1])
-				}
-				for _, r := range depRows {
-					if len(r) != 1 {
-						t.Errorf("page %d deployment row has %d buttons, want 1", p, len(r))
-					}
-					if strings.Contains(r[0].Text, "grafana") || strings.Contains(r[0].Text, "coredns") {
-						t.Errorf("non-allowlisted deployment %q appeared on page %d", r[0].Text, p)
-					}
-					seenLabels = append(seenLabels, r[0].Text)
-				}
-
-				var gotNav []string
-				for _, b := range navRow {
-					gotNav = append(gotNav, b.Data)
-				}
-				if p == 1 && strings.Join(gotNav, ",") != strings.Join(tt.wantFirstNav, ",") {
-					t.Errorf("page 1 nav = %v, want %v", gotNav, tt.wantFirstNav)
-				}
-				if p == totalPages && totalPages > 1 && strings.Join(gotNav, ",") != strings.Join(tt.wantLastNav, ",") {
-					t.Errorf("last page nav = %v, want %v", gotNav, tt.wantLastNav)
-				}
-				if p > 1 && p < totalPages {
-					wantMid := []string{fmt.Sprintf("p|%d", p-1), fmt.Sprintf("p|%d", p+1)}
-					if strings.Join(gotNav, ",") != strings.Join(wantMid, ",") {
-						t.Errorf("page %d nav = %v, want %v", p, gotNav, wantMid)
-					}
-				}
-			}
-
-			// Verify sorted order by namespace then name across all pages.
-			for i := 1; i < len(seenLabels); i++ {
-				if seenLabels[i-1] > seenLabels[i] {
-					t.Errorf("deployments not sorted: %q before %q", seenLabels[i-1], seenLabels[i])
-				}
-			}
+			runMenuPagesCase(t, tt)
 		})
 	}
 }
 
-func TestMenuCallbacks(t *testing.T) {
-	items := append(
+func runMenuPagesCase(t *testing.T, tt menuPagesCase) {
+	lister := &fakeDeploymentLister{items: tt.items, err: tt.listErr}
+	inline := &fakeInlineMessenger{}
+	menu := newDeploymentMenuCommand(BotHandlerDeps{
+		DeploymentLister:  lister,
+		InlineClient:      inline,
+		AllowedNamespaces: tt.allowedNS,
+		Logger:            zap.NewNop(),
+	}, config.DeploymentMenuConfig{
+		Command:        "restart",
+		AllowedChatIDs: []string{"123456789"},
+		PageSize:       tt.pageSize,
+		ConfirmTimeout: 2 * time.Minute,
+	})
+
+	menu.Run(context.Background(), "123456789")
+
+	if len(inline.sent) != 1 {
+		t.Fatalf("sent count = %d, want 1", len(inline.sent))
+	}
+	first := inline.sent[0]
+	if tt.wantEmptyText != "" {
+		assertReplyWithoutKeyboard(t, "empty", first, tt.wantEmptyText)
+		return
+	}
+	if tt.wantFailText != "" {
+		assertReplyWithoutKeyboard(t, "fail", first, tt.wantFailText)
+		return
+	}
+
+	totalPages := len(tt.wantPageCounts)
+	wantPage1Indicator := fmt.Sprintf("Page 1 of %d", totalPages)
+	if !strings.Contains(first.text, wantPage1Indicator) {
+		t.Errorf("page 1 text = %q, want it to contain %q", first.text, wantPage1Indicator)
+	}
+
+	// Verify every page through Run (page 1) and p|<n> callbacks (pages 2..N).
+	var seenLabels []string
+	for p := 1; p <= totalPages; p++ {
+		rows, text := menuPageContent(t, menu, inline, first, p)
+
+		assertCallbackDataBounds(t, rows)
+		wantIndicator := fmt.Sprintf("Page %d of %d", p, totalPages)
+		if !strings.Contains(text, wantIndicator) {
+			t.Errorf("page %d text = %q, want %q", p, text, wantIndicator)
+		}
+
+		depRows, navRow := splitPageRows(rows, totalPages)
+		seenLabels = append(seenLabels, assertPageDeployments(t, p, depRows, tt.wantPageCounts[p-1])...)
+		assertPageNav(t, tt, p, totalPages, navRow)
+	}
+
+	// Verify sorted order by namespace then name across all pages.
+	assertSortedLabels(t, seenLabels)
+}
+
+func assertReplyWithoutKeyboard(t *testing.T, kind string, got sentInline, want string) {
+	t.Helper()
+	if got.text != want || len(got.rows) != 0 {
+		t.Errorf("%s reply = (%q, %d rows), want (%q, 0 rows)", kind, got.text, len(got.rows), want)
+	}
+}
+
+// menuPageContent returns the keyboard and text for page p: page 1 comes from the
+// initial send, later pages from the p|<n> callback edit.
+func menuPageContent(t *testing.T, menu *deploymentMenuCommand, inline *fakeInlineMessenger, first sentInline, p int) ([][]telegram.CallbackButton, string) {
+	t.Helper()
+	if p == 1 {
+		return first.rows, first.text
+	}
+	before := len(inline.edits)
+	menu.HandleCallback(context.Background(), callbackQuery(fmt.Sprintf("cb-%d", p), 123456789, 10, fmt.Sprintf("p|%d", p)))
+	if len(inline.edits) != before+1 {
+		t.Fatalf("page %d edit count = %d, want %d", p, len(inline.edits), before+1)
+	}
+	edit := inline.edits[len(inline.edits)-1]
+	return edit.rows, edit.text
+}
+
+// splitPageRows separates the deployment rows from the trailing navigation row.
+func splitPageRows(rows [][]telegram.CallbackButton, totalPages int) ([][]telegram.CallbackButton, []telegram.CallbackButton) {
+	if totalPages <= 1 {
+		return rows, nil
+	}
+	return rows[:len(rows)-1], rows[len(rows)-1]
+}
+
+// assertPageDeployments checks the deployment buttons on one page and returns their labels.
+func assertPageDeployments(t *testing.T, p int, depRows [][]telegram.CallbackButton, wantCount int) []string {
+	t.Helper()
+	if len(depRows) != wantCount {
+		t.Errorf("page %d deployment buttons = %d, want %d", p, len(depRows), wantCount)
+	}
+	var labels []string
+	for _, r := range depRows {
+		if len(r) != 1 {
+			t.Errorf("page %d deployment row has %d buttons, want 1", p, len(r))
+		}
+		if strings.Contains(r[0].Text, "grafana") || strings.Contains(r[0].Text, "coredns") {
+			t.Errorf("non-allowlisted deployment %q appeared on page %d", r[0].Text, p)
+		}
+		labels = append(labels, r[0].Text)
+	}
+	return labels
+}
+
+func assertPageNav(t *testing.T, tt menuPagesCase, p, totalPages int, navRow []telegram.CallbackButton) {
+	t.Helper()
+	var gotNav []string
+	for _, b := range navRow {
+		gotNav = append(gotNav, b.Data)
+	}
+	if p == 1 && strings.Join(gotNav, ",") != strings.Join(tt.wantFirstNav, ",") {
+		t.Errorf("page 1 nav = %v, want %v", gotNav, tt.wantFirstNav)
+	}
+	if p == totalPages && totalPages > 1 && strings.Join(gotNav, ",") != strings.Join(tt.wantLastNav, ",") {
+		t.Errorf("last page nav = %v, want %v", gotNav, tt.wantLastNav)
+	}
+	if p > 1 && p < totalPages {
+		wantMid := []string{fmt.Sprintf("p|%d", p-1), fmt.Sprintf("p|%d", p+1)}
+		if strings.Join(gotNav, ",") != strings.Join(wantMid, ",") {
+			t.Errorf("page %d nav = %v, want %v", p, gotNav, wantMid)
+		}
+	}
+}
+
+func assertSortedLabels(t *testing.T, labels []string) {
+	t.Helper()
+	for i := 1; i < len(labels); i++ {
+		if labels[i-1] > labels[i] {
+			t.Errorf("deployments not sorted: %q before %q", labels[i-1], labels[i])
+		}
+	}
+}
+
+// callbackFixture holds the fakes and the menu shared by the TestMenuCallbacks cases.
+type callbackFixture struct {
+	now       time.Time
+	lister    *fakeDeploymentLister
+	inline    *fakeInlineMessenger
+	restarter *recordingRestarter
+	messenger *fakeMessenger
+	menu      *deploymentMenuCommand
+}
+
+func callbackMenuItems() []kube.Deployment {
+	return append(
 		[]kube.Deployment{{Namespace: "infrastructure", Name: "github-runner"}},
 		makeDeployments("internal-apps", 38)...,
 	)
+}
 
-	newMenu := func(allowedChats []string, lister *fakeDeploymentLister, inline *fakeInlineMessenger, restarter *recordingRestarter, messenger *fakeMessenger, logger *zap.Logger, clock *time.Time) *deploymentMenuCommand {
-		menu := newDeploymentMenuCommand(BotHandlerDeps{
-			KubeClient:        restarter,
-			DeploymentLister:  lister,
-			TelegramClient:    messenger,
-			InlineClient:      inline,
-			AllowedNamespaces: []string{"infrastructure", "internal-apps"},
-			RestartReady:      config.RestartReadyConfig{Timeout: time.Minute, PollInterval: time.Second},
-			Logger:            logger,
-		}, config.DeploymentMenuConfig{
-			Command:        "restart",
-			AllowedChatIDs: allowedChats,
-			PageSize:       8,
-			ConfirmTimeout: 2 * time.Minute,
-		})
-		menu.now = func() time.Time { return *clock }
-		return menu
+func newCallbackFixture(allowedChats []string, logger *zap.Logger) *callbackFixture {
+	f := &callbackFixture{
+		now:       time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		lister:    &fakeDeploymentLister{items: callbackMenuItems()},
+		inline:    &fakeInlineMessenger{},
+		restarter: &recordingRestarter{},
+		messenger: &fakeMessenger{},
 	}
+	f.menu = newDeploymentMenuCommand(BotHandlerDeps{
+		KubeClient:        f.restarter,
+		DeploymentLister:  f.lister,
+		TelegramClient:    f.messenger,
+		InlineClient:      f.inline,
+		AllowedNamespaces: []string{"infrastructure", "internal-apps"},
+		RestartReady:      config.RestartReadyConfig{Timeout: time.Minute, PollInterval: time.Second},
+		Logger:            logger,
+	}, config.DeploymentMenuConfig{
+		Command:        "restart",
+		AllowedChatIDs: allowedChats,
+		PageSize:       8,
+		ConfirmTimeout: 2 * time.Minute,
+	})
+	f.menu.now = func() time.Time { return f.now }
+	return f
+}
 
+// assertConfirmShown checks the confirmation edit after a select tap, before any Yes.
+func assertConfirmShown(t *testing.T, f *callbackFixture) {
+	t.Helper()
+	if len(f.inline.edits) != 1 {
+		t.Fatalf("edits = %d, want 1", len(f.inline.edits))
+	}
+	if !strings.Contains(f.inline.edits[0].text, "infrastructure/github-runner") {
+		t.Errorf("confirm text = %q, want infrastructure/github-runner", f.inline.edits[0].text)
+	}
+	if len(f.inline.edits[0].rows) != 1 || len(f.inline.edits[0].rows[0]) != 2 {
+		t.Fatalf("confirm buttons = %#v, want 1 row with Yes and Cancel", f.inline.edits[0].rows)
+	}
+	if atomic.LoadInt32(&f.restarter.rolloutCnt) != 0 || f.restarter.restartedDp != "" {
+		t.Fatalf("restart must not run before Yes")
+	}
+	if len(f.inline.answers) != 1 || f.inline.answers[0].id != "cb-s" {
+		t.Fatalf("answers = %#v, want 1 answer for cb-s", f.inline.answers)
+	}
+}
+
+func TestMenuCallbacks(t *testing.T) {
 	tests := []struct {
 		name string
 		run  func(t *testing.T)
 	}{
 		{
 			name: "select shows confirmation without restarting, then Yes restarts via shared runner",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				messenger := &fakeMessenger{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, messenger, zap.NewNop(), &now)
-
-				// Index 0 in sorted order is infrastructure/github-runner.
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-
-				if len(inline.edits) != 1 {
-					t.Fatalf("edits = %d, want 1", len(inline.edits))
-				}
-				if !strings.Contains(inline.edits[0].text, "infrastructure/github-runner") {
-					t.Errorf("confirm text = %q, want infrastructure/github-runner", inline.edits[0].text)
-				}
-				if len(inline.edits[0].rows) != 1 || len(inline.edits[0].rows[0]) != 2 {
-					t.Fatalf("confirm buttons = %#v, want 1 row with Yes and Cancel", inline.edits[0].rows)
-				}
-				if atomic.LoadInt32(&restarter.rolloutCnt) != 0 || restarter.restartedDp != "" {
-					t.Fatalf("restart must not run before Yes")
-				}
-				if len(inline.answers) != 1 || inline.answers[0].id != "cb-s" {
-					t.Fatalf("answers = %#v, want 1 answer for cb-s", inline.answers)
-				}
-
-				yesData := inline.edits[0].rows[0][0].Data
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
-
-				gotMsgs := waitForMessageCount(t, messenger, 2, time.Second)
-				if !strings.Contains(gotMsgs[0], "🔄 Deployment *github-runner* restart triggered") {
-					t.Errorf("first msg = %q, want restart_triggered", gotMsgs[0])
-				}
-				if !strings.Contains(gotMsgs[1], "✅ Deployment *github-runner* is up and running again.") {
-					t.Errorf("second msg = %q, want restart_ready", gotMsgs[1])
-				}
-				if len(inline.edits) != 2 || len(inline.edits[1].rows) != 0 {
-					t.Errorf("confirm edit after Yes = %#v, want buttons cleared", inline.edits)
-				}
-				if len(inline.answers) != 2 {
-					t.Errorf("answers = %d, want 2", len(inline.answers))
-				}
-			},
+			run:  testCallbackSelectThenYes,
 		},
 		{
 			name: "Yes API error replies restart_failed and starts no readiness wait",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{restartErr: errors.New("status 403")}
-				messenger := &fakeMessenger{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, messenger, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-				yesData := inline.edits[0].rows[0][0].Data
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
-
-				gotMsgs := messenger.snapshot()
-				if len(gotMsgs) != 1 || !strings.Contains(gotMsgs[0], "Failed to restart the deployment") {
-					t.Errorf("messages = %#v, want restart_failed", gotMsgs)
-				}
-				if atomic.LoadInt32(&restarter.rolloutCnt) != 0 {
-					t.Errorf("rollout wait started on 403 error")
-				}
-			},
+			run:  testCallbackYesAPIError,
 		},
 		{
 			name: "Cancel edits message to menu.cancelled with no buttons and no restart",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				messenger := &fakeMessenger{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, messenger, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-				cancelData := inline.edits[0].rows[0][1].Data
-				menu.HandleCallback(context.Background(), callbackQuery("cb-n", 123456789, 42, cancelData))
-
-				if len(inline.edits) != 2 || inline.edits[1].text != "❎ Restart cancelled." || len(inline.edits[1].rows) != 0 {
-					t.Errorf("cancel edit = %#v, want menu.cancelled with no buttons", inline.edits)
-				}
-				if restarter.restartedDp != "" {
-					t.Errorf("restart ran on cancel: %q", restarter.restartedDp)
-				}
-			},
+			run:  testCallbackCancel,
 		},
 		{
 			name: "forged deployment name in s| callback is rejected as unknown",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, &fakeMessenger{}, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-forged", 123456789, 42, "s|kube-system/coredns"))
-
-				if len(inline.edits) != 0 {
-					t.Errorf("edits = %d, want 0", len(inline.edits))
-				}
-				if len(inline.answers) != 1 || inline.answers[0].text != "❓ Unknown command." {
-					t.Errorf("answers = %#v, want unknown command", inline.answers)
-				}
-				if lister.calls != 0 || restarter.restartedDp != "" {
-					t.Errorf("forged callback triggered list (%d) or restart (%q)", lister.calls, restarter.restartedDp)
-				}
-			},
+			run:  testCallbackForgedName,
 		},
 		{
 			name: "index 57 of 39 is answered with menu.expired and performs no edit or restart",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, &fakeMessenger{}, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-oob", 123456789, 42, "s|57"))
-
-				if len(inline.edits) != 0 {
-					t.Errorf("edits = %d, want 0", len(inline.edits))
-				}
-				if len(inline.answers) != 1 || !strings.Contains(inline.answers[0].text, "expired") {
-					t.Errorf("answers = %#v, want menu.expired", inline.answers)
-				}
-				if restarter.restartedDp != "" {
-					t.Errorf("restart ran on out-of-range index")
-				}
-			},
+			run:  testCallbackIndexOutOfRange,
 		},
 		{
 			name: "Yes after expiry is answered with menu.expired and performs no restart",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, &fakeMessenger{}, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-				yesData := inline.edits[0].rows[0][0].Data
-				now = now.Add(3 * time.Minute)
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
-
-				if len(inline.edits) != 1 {
-					t.Errorf("edits = %d, want 1 (no edit on expired Yes)", len(inline.edits))
-				}
-				if len(inline.answers) != 2 || !strings.Contains(inline.answers[1].text, "expired") {
-					t.Errorf("answers = %#v, want second answer menu.expired", inline.answers)
-				}
-				if restarter.restartedDp != "" {
-					t.Errorf("restart ran on expired Yes")
-				}
-			},
+			run:  testCallbackYesAfterExpiry,
 		},
 		{
 			name: "Yes twice restarts once and answers second tap with menu.expired",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				messenger := &fakeMessenger{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, messenger, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-				yesData := inline.edits[0].rows[0][0].Data
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y1", 123456789, 42, yesData))
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y2", 123456789, 42, yesData))
-
-				waitForMessageCount(t, messenger, 2, time.Second)
-				if atomic.LoadInt32(&restarter.rolloutCnt) != 1 {
-					t.Errorf("rollout calls = %d, want 1", atomic.LoadInt32(&restarter.rolloutCnt))
-				}
-				if len(inline.answers) != 3 || !strings.Contains(inline.answers[2].text, "expired") {
-					t.Errorf("answers = %#v, want third answer menu.expired", inline.answers)
-				}
-			},
+			run:  testCallbackYesTwice,
 		},
 		{
 			name: "cross-chat Yes is rejected as menu.unauthorized with no restart",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				core, logs := observer.New(zap.WarnLevel)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				// Both chats are in allowed_chat_ids to exercise pendingStore chat binding specifically.
-				menu := newMenu([]string{"123456789", "555000111"}, lister, inline, restarter, &fakeMessenger{}, zap.New(core), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
-				yesData := inline.edits[0].rows[0][0].Data
-				menu.HandleCallback(context.Background(), callbackQuery("cb-y-other", 555000111, 42, yesData))
-
-				if restarter.restartedDp != "" {
-					t.Errorf("cross-chat Yes restarted %q", restarter.restartedDp)
-				}
-				if len(inline.answers) != 2 || inline.answers[1].text != "🚫 You are not authorized to run this command." {
-					t.Errorf("answers = %#v, want menu.unauthorized", inline.answers)
-				}
-				if logs.FilterMessage("Cross-chat restart confirmation attempt").Len() != 1 {
-					t.Errorf("expected warning log for cross-chat confirmation attempt")
-				}
-			},
+			run:  testCallbackCrossChatYes,
 		},
 		{
 			name: "unauthorized page tap answers menu.unauthorized, logs warning with chat_id, and does not edit",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				core, logs := observer.New(zap.WarnLevel)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				restarter := &recordingRestarter{}
-				menu := newMenu([]string{"123456789"}, lister, inline, restarter, &fakeMessenger{}, zap.New(core), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-unauth", 555000111, 42, "p|2"))
-
-				if len(inline.edits) != 0 || lister.calls != 0 {
-					t.Errorf("unauthorized tap edited (%d) or listed (%d)", len(inline.edits), lister.calls)
-				}
-				if len(inline.answers) != 1 || inline.answers[0].text != "🚫 You are not authorized to run this command." {
-					t.Errorf("answers = %#v, want menu.unauthorized", inline.answers)
-				}
-				warned := logs.FilterMessage("Unauthorized Telegram menu callback attempt").All()
-				if len(warned) != 1 || warned[0].ContextMap()["chat_id"] != "555000111" {
-					t.Errorf("warning logs = %v, want one with chat_id=555000111", warned)
-				}
-			},
+			run:  testCallbackUnauthorizedPage,
 		},
 		{
 			name: "empty allowed_chat_ids denies every chat",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{}
-				menu := newMenu(nil, lister, inline, &recordingRestarter{}, &fakeMessenger{}, zap.NewNop(), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-empty", 123456789, 42, "p|1"))
-
-				if len(inline.edits) != 0 {
-					t.Errorf("edits = %d, want 0", len(inline.edits))
-				}
-				if len(inline.answers) != 1 || inline.answers[0].text != "🚫 You are not authorized to run this command." {
-					t.Errorf("answers = %#v, want menu.unauthorized", inline.answers)
-				}
-			},
+			run:  testCallbackEmptyAllowedChats,
 		},
 		{
 			name: "list error during page tap logs error and answers menu.failed",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				core, logs := observer.New(zap.ErrorLevel)
-				lister := &fakeDeploymentLister{err: errors.New("status 500")}
-				inline := &fakeInlineMessenger{}
-				menu := newMenu([]string{"123456789"}, lister, inline, &recordingRestarter{}, &fakeMessenger{}, zap.New(core), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-err", 123456789, 42, "p|2"))
-
-				if len(inline.edits) != 0 {
-					t.Errorf("edits = %d, want 0", len(inline.edits))
-				}
-				if len(inline.answers) != 1 || inline.answers[0].text != "❌ Failed to load Deployments. Check the hub logs or try again later." {
-					t.Errorf("answers = %#v, want menu.failed", inline.answers)
-				}
-				if logs.FilterMessage("Failed to list deployments for menu").Len() != 1 {
-					t.Errorf("expected error log for failed list")
-				}
-			},
+			run:  testCallbackListError,
 		},
 		{
 			name: "message is not modified edit error is logged at debug and ignored",
-			run: func(t *testing.T) {
-				now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-				core, logs := observer.New(zap.DebugLevel)
-				lister := &fakeDeploymentLister{items: items}
-				inline := &fakeInlineMessenger{editErr: errors.New("Bad Request: message is not modified")}
-				menu := newMenu([]string{"123456789"}, lister, inline, &recordingRestarter{}, &fakeMessenger{}, zap.New(core), &now)
-
-				menu.HandleCallback(context.Background(), callbackQuery("cb-same", 123456789, 42, "p|1"))
-
-				if logs.FilterLevelExact(zap.ErrorLevel).Len() != 0 {
-					t.Errorf("unexpected error logs: %v", logs.FilterLevelExact(zap.ErrorLevel).All())
-				}
-				if logs.FilterMessage("Menu message unchanged").Len() != 1 {
-					t.Errorf("expected debug log for unchanged message")
-				}
-				if len(inline.answers) != 1 {
-					t.Errorf("answers = %d, want 1", len(inline.answers))
-				}
-			},
+			run:  testCallbackMessageUnchanged,
 		},
 	}
 
@@ -629,5 +449,217 @@ func TestMenuCallbacks(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.run(t)
 		})
+	}
+}
+
+func testCallbackSelectThenYes(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	// Index 0 in sorted order is infrastructure/github-runner.
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	assertConfirmShown(t, f)
+
+	yesData := f.inline.edits[0].rows[0][0].Data
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
+
+	gotMsgs := waitForMessageCount(t, f.messenger, 2, time.Second)
+	if !strings.Contains(gotMsgs[0], "🔄 Deployment *github-runner* restart triggered") {
+		t.Errorf("first msg = %q, want restart_triggered", gotMsgs[0])
+	}
+	if !strings.Contains(gotMsgs[1], "✅ Deployment *github-runner* is up and running again.") {
+		t.Errorf("second msg = %q, want restart_ready", gotMsgs[1])
+	}
+	if len(f.inline.edits) != 2 || len(f.inline.edits[1].rows) != 0 {
+		t.Errorf("confirm edit after Yes = %#v, want buttons cleared", f.inline.edits)
+	}
+	if len(f.inline.answers) != 2 {
+		t.Errorf("answers = %d, want 2", len(f.inline.answers))
+	}
+}
+
+func testCallbackYesAPIError(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+	f.restarter.restartErr = errors.New("status 403")
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	yesData := f.inline.edits[0].rows[0][0].Data
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
+
+	gotMsgs := f.messenger.snapshot()
+	if len(gotMsgs) != 1 || !strings.Contains(gotMsgs[0], "Failed to restart the deployment") {
+		t.Errorf("messages = %#v, want restart_failed", gotMsgs)
+	}
+	if atomic.LoadInt32(&f.restarter.rolloutCnt) != 0 {
+		t.Errorf("rollout wait started on 403 error")
+	}
+}
+
+func testCallbackCancel(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	cancelData := f.inline.edits[0].rows[0][1].Data
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-n", 123456789, 42, cancelData))
+
+	if len(f.inline.edits) != 2 || f.inline.edits[1].text != "❎ Restart cancelled." || len(f.inline.edits[1].rows) != 0 {
+		t.Errorf("cancel edit = %#v, want menu.cancelled with no buttons", f.inline.edits)
+	}
+	if f.restarter.restartedDp != "" {
+		t.Errorf("restart ran on cancel: %q", f.restarter.restartedDp)
+	}
+}
+
+func testCallbackForgedName(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-forged", 123456789, 42, "s|kube-system/coredns"))
+
+	if len(f.inline.edits) != 0 {
+		t.Errorf("edits = %d, want 0", len(f.inline.edits))
+	}
+	if len(f.inline.answers) != 1 || f.inline.answers[0].text != "❓ Unknown command." {
+		t.Errorf("answers = %#v, want unknown command", f.inline.answers)
+	}
+	if f.lister.calls != 0 || f.restarter.restartedDp != "" {
+		t.Errorf("forged callback triggered list (%d) or restart (%q)", f.lister.calls, f.restarter.restartedDp)
+	}
+}
+
+func testCallbackIndexOutOfRange(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-oob", 123456789, 42, "s|57"))
+
+	if len(f.inline.edits) != 0 {
+		t.Errorf("edits = %d, want 0", len(f.inline.edits))
+	}
+	if len(f.inline.answers) != 1 || !strings.Contains(f.inline.answers[0].text, "expired") {
+		t.Errorf("answers = %#v, want menu.expired", f.inline.answers)
+	}
+	if f.restarter.restartedDp != "" {
+		t.Errorf("restart ran on out-of-range index")
+	}
+}
+
+func testCallbackYesAfterExpiry(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	yesData := f.inline.edits[0].rows[0][0].Data
+	f.now = f.now.Add(3 * time.Minute)
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y", 123456789, 42, yesData))
+
+	if len(f.inline.edits) != 1 {
+		t.Errorf("edits = %d, want 1 (no edit on expired Yes)", len(f.inline.edits))
+	}
+	if len(f.inline.answers) != 2 || !strings.Contains(f.inline.answers[1].text, "expired") {
+		t.Errorf("answers = %#v, want second answer menu.expired", f.inline.answers)
+	}
+	if f.restarter.restartedDp != "" {
+		t.Errorf("restart ran on expired Yes")
+	}
+}
+
+func testCallbackYesTwice(t *testing.T) {
+	f := newCallbackFixture([]string{"123456789"}, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	yesData := f.inline.edits[0].rows[0][0].Data
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y1", 123456789, 42, yesData))
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y2", 123456789, 42, yesData))
+
+	waitForMessageCount(t, f.messenger, 2, time.Second)
+	if atomic.LoadInt32(&f.restarter.rolloutCnt) != 1 {
+		t.Errorf("rollout calls = %d, want 1", atomic.LoadInt32(&f.restarter.rolloutCnt))
+	}
+	if len(f.inline.answers) != 3 || !strings.Contains(f.inline.answers[2].text, "expired") {
+		t.Errorf("answers = %#v, want third answer menu.expired", f.inline.answers)
+	}
+}
+
+func testCallbackCrossChatYes(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	// Both chats are in allowed_chat_ids to exercise pendingStore chat binding specifically.
+	f := newCallbackFixture([]string{"123456789", "555000111"}, zap.New(core))
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-s", 123456789, 42, "s|0"))
+	yesData := f.inline.edits[0].rows[0][0].Data
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-y-other", 555000111, 42, yesData))
+
+	if f.restarter.restartedDp != "" {
+		t.Errorf("cross-chat Yes restarted %q", f.restarter.restartedDp)
+	}
+	if len(f.inline.answers) != 2 || f.inline.answers[1].text != "🚫 You are not authorized to run this command." {
+		t.Errorf("answers = %#v, want menu.unauthorized", f.inline.answers)
+	}
+	if logs.FilterMessage("Cross-chat restart confirmation attempt").Len() != 1 {
+		t.Errorf("expected warning log for cross-chat confirmation attempt")
+	}
+}
+
+func testCallbackUnauthorizedPage(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	f := newCallbackFixture([]string{"123456789"}, zap.New(core))
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-unauth", 555000111, 42, "p|2"))
+
+	if len(f.inline.edits) != 0 || f.lister.calls != 0 {
+		t.Errorf("unauthorized tap edited (%d) or listed (%d)", len(f.inline.edits), f.lister.calls)
+	}
+	if len(f.inline.answers) != 1 || f.inline.answers[0].text != "🚫 You are not authorized to run this command." {
+		t.Errorf("answers = %#v, want menu.unauthorized", f.inline.answers)
+	}
+	warned := logs.FilterMessage("Unauthorized Telegram menu callback attempt").All()
+	if len(warned) != 1 || warned[0].ContextMap()["chat_id"] != "555000111" {
+		t.Errorf("warning logs = %v, want one with chat_id=555000111", warned)
+	}
+}
+
+func testCallbackEmptyAllowedChats(t *testing.T) {
+	f := newCallbackFixture(nil, zap.NewNop())
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-empty", 123456789, 42, "p|1"))
+
+	if len(f.inline.edits) != 0 {
+		t.Errorf("edits = %d, want 0", len(f.inline.edits))
+	}
+	if len(f.inline.answers) != 1 || f.inline.answers[0].text != "🚫 You are not authorized to run this command." {
+		t.Errorf("answers = %#v, want menu.unauthorized", f.inline.answers)
+	}
+}
+
+func testCallbackListError(t *testing.T) {
+	core, logs := observer.New(zap.ErrorLevel)
+	f := newCallbackFixture([]string{"123456789"}, zap.New(core))
+	f.lister.err = errors.New("status 500")
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-err", 123456789, 42, "p|2"))
+
+	if len(f.inline.edits) != 0 {
+		t.Errorf("edits = %d, want 0", len(f.inline.edits))
+	}
+	if len(f.inline.answers) != 1 || f.inline.answers[0].text != "❌ Failed to load Deployments. Check the hub logs or try again later." {
+		t.Errorf("answers = %#v, want menu.failed", f.inline.answers)
+	}
+	if logs.FilterMessage("Failed to list deployments for menu").Len() != 1 {
+		t.Errorf("expected error log for failed list")
+	}
+}
+
+func testCallbackMessageUnchanged(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	f := newCallbackFixture([]string{"123456789"}, zap.New(core))
+	f.inline.editErr = errors.New("Bad Request: message is not modified")
+
+	f.menu.HandleCallback(context.Background(), callbackQuery("cb-same", 123456789, 42, "p|1"))
+
+	if logs.FilterLevelExact(zap.ErrorLevel).Len() != 0 {
+		t.Errorf("unexpected error logs: %v", logs.FilterLevelExact(zap.ErrorLevel).All())
+	}
+	if logs.FilterMessage("Menu message unchanged").Len() != 1 {
+		t.Errorf("expected debug log for unchanged message")
+	}
+	if len(f.inline.answers) != 1 {
+		t.Errorf("answers = %d, want 1", len(f.inline.answers))
 	}
 }

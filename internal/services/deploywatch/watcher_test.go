@@ -113,20 +113,21 @@ func stableDeployment(ns, name string, gen int64) kube.Deployment {
 	}
 }
 
-func TestWatcherLoop(t *testing.T) {
-	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+// watcherLoopCase is one Watcher.Run scenario: scripted list and watch steps plus the expected calls, backoffs, notifications and logs.
+type watcherLoopCase struct {
+	name           string
+	lists          []listStep
+	watches        []watchStep
+	failNotifyFor  map[string]error
+	wantListCalls  int
+	wantWatchRVs   []string
+	wantBackoffs   []time.Duration
+	wantMsgKeys    []string
+	wantLogMessage string
+}
 
-	tests := []struct {
-		name           string
-		lists          []listStep
-		watches        []watchStep
-		failNotifyFor  map[string]error
-		wantListCalls  int
-		wantWatchRVs   []string
-		wantBackoffs   []time.Duration
-		wantMsgKeys    []string
-		wantLogMessage string
-	}{
+func TestWatcherLoop(t *testing.T) {
+	tests := []watcherLoopCase{
 		{
 			name: "seed sends no messages",
 			lists: []listStep{
@@ -274,56 +275,75 @@ func TestWatcherLoop(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			src := &scriptedSource{
-				lists:        tt.lists,
-				watches:      tt.watches,
-				cancelOnDone: cancel,
-			}
-			reducer := NewDeploymentReducer(DeploymentReducerConfig{
-				Debounce:       10 * time.Second,
-				RolloutTimeout: 10 * time.Minute,
-			})
-			notifier := &recordingNotifier{failFor: tt.failNotifyFor}
-			core, logs := observer.New(zap.WarnLevel)
-
-			w := NewWatcher[kube.Deployment](src, reducer, notifier, WatcherConfig{
-				PollInterval: 0, // sweep tested separately in TestWatcherSweepTicker
-				BackoffMin:   time.Second,
-				BackoffMax:   time.Minute,
-			}, zap.New(core))
-			w.now = func() time.Time { return baseTime }
-			var gotBackoffs []time.Duration
-			w.sleep = func(_ context.Context, d time.Duration) error {
-				gotBackoffs = append(gotBackoffs, d)
-				return nil
-			}
-
-			w.Run(ctx)
-
-			if src.listCalls != tt.wantListCalls {
-				t.Errorf("list calls = %d, want %d", src.listCalls, tt.wantListCalls)
-			}
-			if !slices.Equal(src.watchRVs, tt.wantWatchRVs) {
-				t.Errorf("watch RVs = %v, want %v", src.watchRVs, tt.wantWatchRVs)
-			}
-			if !slices.Equal(gotBackoffs, tt.wantBackoffs) {
-				t.Errorf("backoffs = %v, want %v", gotBackoffs, tt.wantBackoffs)
-			}
-			msgs := notifier.snapshot()
-			var gotKeys []string
-			for _, m := range msgs {
-				gotKeys = append(gotKeys, m.Key)
-			}
-			if !slices.Equal(gotKeys, tt.wantMsgKeys) {
-				t.Errorf("message keys = %v, want %v", gotKeys, tt.wantMsgKeys)
-			}
-			if tt.wantLogMessage != "" && logs.FilterMessage(tt.wantLogMessage).Len() == 0 {
-				t.Errorf("expected log message %q, got logs %v", tt.wantLogMessage, logs.All())
-			}
+			runWatcherLoopCase(t, tt)
 		})
+	}
+}
+
+// runWatcherLoopCase runs a Watcher against the scripted source and checks calls, backoffs, notifications and logs.
+func runWatcherLoopCase(t *testing.T, tt watcherLoopCase) {
+	t.Helper()
+	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	src := &scriptedSource{
+		lists:        tt.lists,
+		watches:      tt.watches,
+		cancelOnDone: cancel,
+	}
+	reducer := NewDeploymentReducer(DeploymentReducerConfig{
+		Debounce:       10 * time.Second,
+		RolloutTimeout: 10 * time.Minute,
+	})
+	notifier := &recordingNotifier{failFor: tt.failNotifyFor}
+	core, logs := observer.New(zap.WarnLevel)
+
+	w := NewWatcher[kube.Deployment](src, reducer, notifier, WatcherConfig{
+		PollInterval: 0, // sweep tested separately in TestWatcherSweepTicker
+		BackoffMin:   time.Second,
+		BackoffMax:   time.Minute,
+	}, zap.New(core))
+	w.now = func() time.Time { return baseTime }
+	var gotBackoffs []time.Duration
+	w.sleep = func(_ context.Context, d time.Duration) error {
+		gotBackoffs = append(gotBackoffs, d)
+		return nil
+	}
+
+	w.Run(ctx)
+
+	assertWatcherCalls(t, src, tt, gotBackoffs)
+	assertWatcherMessages(t, notifier, tt)
+	if tt.wantLogMessage != "" && logs.FilterMessage(tt.wantLogMessage).Len() == 0 {
+		t.Errorf("expected log message %q, got logs %v", tt.wantLogMessage, logs.All())
+	}
+}
+
+// assertWatcherCalls checks list count, watch resourceVersions and the recorded backoff sleeps.
+func assertWatcherCalls(t *testing.T, src *scriptedSource, tt watcherLoopCase, gotBackoffs []time.Duration) {
+	t.Helper()
+	if src.listCalls != tt.wantListCalls {
+		t.Errorf("list calls = %d, want %d", src.listCalls, tt.wantListCalls)
+	}
+	if !slices.Equal(src.watchRVs, tt.wantWatchRVs) {
+		t.Errorf("watch RVs = %v, want %v", src.watchRVs, tt.wantWatchRVs)
+	}
+	if !slices.Equal(gotBackoffs, tt.wantBackoffs) {
+		t.Errorf("backoffs = %v, want %v", gotBackoffs, tt.wantBackoffs)
+	}
+}
+
+// assertWatcherMessages checks the delivered message keys in order.
+func assertWatcherMessages(t *testing.T, notifier *recordingNotifier, tt watcherLoopCase) {
+	t.Helper()
+	msgs := notifier.snapshot()
+	var gotKeys []string
+	for _, m := range msgs {
+		gotKeys = append(gotKeys, m.Key)
+	}
+	if !slices.Equal(gotKeys, tt.wantMsgKeys) {
+		t.Errorf("message keys = %v, want %v", gotKeys, tt.wantMsgKeys)
 	}
 }
 

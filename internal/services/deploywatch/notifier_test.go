@@ -53,22 +53,25 @@ func mustCatalog(t *testing.T, overrides map[string]any) *messages.Catalog {
 	return cat
 }
 
+// notifierCase is one CatalogNotifier scenario: inputs plus the expected send and log outcome.
+type notifierCase struct {
+	name           string
+	catalog        CatalogRenderer
+	messenger      *fakeHTMLMessenger
+	chatID         string
+	msg            Message
+	wantErr        bool
+	wantSentCount  int
+	wantSentText   string
+	wantLogDeploy  string
+	wantLogNS      string
+	wantOmittedVar string
+}
+
 func TestCatalogNotifier(t *testing.T) {
 	sendErr := errors.New("telegram 500")
 
-	tests := []struct {
-		name           string
-		catalog        CatalogRenderer
-		messenger      *fakeHTMLMessenger
-		chatID         string
-		msg            Message
-		wantErr        bool
-		wantSentCount  int
-		wantSentText   string
-		wantLogDeploy  string
-		wantLogNS      string
-		wantOmittedVar string
-	}{
+	tests := []notifierCase{
 		{
 			name: "override text renders Rollout de automation-hub en internal-apps, revision 8.",
 			catalog: &stubRenderer{
@@ -185,45 +188,74 @@ func TestCatalogNotifier(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			core, logs := observer.New(zap.ErrorLevel)
-			notifier := NewCatalogNotifier(tt.catalog, tt.messenger, tt.chatID, zap.New(core))
-
-			err := notifier.Notify(tt.msg)
-			if tt.wantErr && err == nil {
-				t.Fatalf("Notify() error = nil, want error")
-			}
-			if !tt.wantErr && err != nil {
-				t.Fatalf("Notify() error = %v, want nil", err)
-			}
-			if len(tt.messenger.sent) != tt.wantSentCount {
-				t.Fatalf("sent count = %d, want %d", len(tt.messenger.sent), tt.wantSentCount)
-			}
-			if tt.wantSentText != "" {
-				got := tt.messenger.sent[0]
-				if got.chatID != tt.chatID {
-					t.Errorf("chatID = %q, want %q", got.chatID, tt.chatID)
-				}
-				if got.text != tt.wantSentText {
-					t.Errorf("text = %q, want %q", got.text, tt.wantSentText)
-				}
-			}
-			if tt.wantOmittedVar != "" {
-				if sr, ok := tt.catalog.(*stubRenderer); ok {
-					if _, exists := sr.gotVars[tt.wantOmittedVar]; exists {
-						t.Errorf("var %q should have been dropped before render, got %v", tt.wantOmittedVar, sr.gotVars)
-					}
-				}
-			}
-			if tt.wantLogDeploy != "" {
-				entries := logs.All()
-				if len(entries) == 0 {
-					t.Fatalf("expected error log entry, got none")
-				}
-				fields := entries[0].ContextMap()
-				if fields["deployment"] != tt.wantLogDeploy || fields["namespace"] != tt.wantLogNS {
-					t.Errorf("log fields = %v, want deployment=%q namespace=%q", fields, tt.wantLogDeploy, tt.wantLogNS)
-				}
-			}
+			runNotifierCase(t, tt)
 		})
+	}
+}
+
+// runNotifierCase delivers tt.msg through a CatalogNotifier and checks error, sends, dropped vars and logs.
+func runNotifierCase(t *testing.T, tt notifierCase) {
+	t.Helper()
+	core, logs := observer.New(zap.ErrorLevel)
+	notifier := NewCatalogNotifier(tt.catalog, tt.messenger, tt.chatID, zap.New(core))
+
+	err := notifier.Notify(tt.msg)
+	assertNotifyErr(t, tt, err)
+	assertSentMessages(t, tt)
+	assertOmittedVar(t, tt)
+	assertErrorLog(t, tt, logs)
+}
+
+func assertNotifyErr(t *testing.T, tt notifierCase, err error) {
+	t.Helper()
+	if tt.wantErr && err == nil {
+		t.Fatalf("Notify() error = nil, want error")
+	}
+	if !tt.wantErr && err != nil {
+		t.Fatalf("Notify() error = %v, want nil", err)
+	}
+}
+
+func assertSentMessages(t *testing.T, tt notifierCase) {
+	t.Helper()
+	if len(tt.messenger.sent) != tt.wantSentCount {
+		t.Fatalf("sent count = %d, want %d", len(tt.messenger.sent), tt.wantSentCount)
+	}
+	if tt.wantSentText == "" {
+		return
+	}
+	got := tt.messenger.sent[0]
+	if got.chatID != tt.chatID {
+		t.Errorf("chatID = %q, want %q", got.chatID, tt.chatID)
+	}
+	if got.text != tt.wantSentText {
+		t.Errorf("text = %q, want %q", got.text, tt.wantSentText)
+	}
+}
+
+func assertOmittedVar(t *testing.T, tt notifierCase) {
+	t.Helper()
+	if tt.wantOmittedVar == "" {
+		return
+	}
+	if sr, ok := tt.catalog.(*stubRenderer); ok {
+		if _, exists := sr.gotVars[tt.wantOmittedVar]; exists {
+			t.Errorf("var %q should have been dropped before render, got %v", tt.wantOmittedVar, sr.gotVars)
+		}
+	}
+}
+
+func assertErrorLog(t *testing.T, tt notifierCase, logs *observer.ObservedLogs) {
+	t.Helper()
+	if tt.wantLogDeploy == "" {
+		return
+	}
+	entries := logs.All()
+	if len(entries) == 0 {
+		t.Fatalf("expected error log entry, got none")
+	}
+	fields := entries[0].ContextMap()
+	if fields["deployment"] != tt.wantLogDeploy || fields["namespace"] != tt.wantLogNS {
+		t.Errorf("log fields = %v, want deployment=%q namespace=%q", fields, tt.wantLogDeploy, tt.wantLogNS)
 	}
 }
