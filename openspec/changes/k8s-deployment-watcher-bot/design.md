@@ -225,6 +225,21 @@ Every callback is checked against the chat allowlist first, then against the liv
 
 A covered restart depends on the watcher. If the watch is disconnected for longer than `rollout_timeout`, the result is sent when the watcher resumes and sweeps, not earlier. There is no bot-side fallback. The watcher's sweep must keep running during reconnect backoff so that a timeout is still reported; task 9.10 proves this.
 
+## Phase 2 (ArgoCD Application watch)
+
+Phase 2 changes no phase 1 code except the wiring in `main.go` (task 8.4). It reuses the generic `watchResource`, the `Watcher` loop, the `Reducer[T]` interface and the `catalogNotifier` with `Message.Lines`.
+
+- **Source.** `kube.Application` with its own raw decode, listed and watched through `listResource` and `watchResource` on `/apis/argoproj.io/v1alpha1/namespaces/<application_watch.namespace>/applications`. The namespace comes from config (default `argocd`). The decode reads `status.operationState.phase`, `status.operationState.startedAt`, `status.operationState.syncResult.revision` and `.revisions`, `status.sync.revision` and `.revisions`, and `status.health.status`. Both `revision` and `revisions` are read for both `sync` and `syncResult`.
+- **Revision (resolved from cluster data).** In this homelab every Application uses `sources:` (a Helm chart plus two git sources), and the top-level `revision` strings are empty. The revisions live in arrays, for example `["5.3.0","904c40b82f463f8c749e2914f28bf19e3a15afc3","904c40b82f463f8c749e2914f28bf19e3a15afc3"]` (chart version, values repo sha, manifests repo sha). The shown revision is the first non-empty of: (1) `syncResult.revision`, (2) the last element of `syncResult.revisions`, (3) `sync.revision`, (4) the last element of `sync.revisions`. A 40-character hex value is shortened to 7 characters. Anything else, such as a chart version `5.3.0`, is shown as is. When all four are empty, `application.revision_line` is omitted through `Message.Lines`, never printed empty. Function `applicationRevision` in `application_reducer.go` implements the chain.
+- **Reducer.** `ApplicationReducer` implements `Reducer[kube.Application]`. `Sweep` returns nothing, because no outcome is time-based.
+  - Sync failed: `status.operationState.phase` is `Failed` or `Error`. The dedupe key is the pair (`startedAt`, phase). One message per operation. A new operation with a later `startedAt` that fails again sends again.
+  - Degraded: `status.health.status == Degraded`. One message per transition into `Degraded`. The state is a boolean `degraded`, set when the Application enters Degraded and cleared when it leaves. A later re-entry sends again.
+  - Recovery (leaving Degraded, or a successful sync) sends nothing. Recovery notification is out of scope.
+- **Seed.** The seed records the same state silently. An Application already failed at seed records its operation key as notified, so the same operation never sends. An Application already Degraded at seed records `degraded = true`, so it sends nothing until it leaves and re-enters. Its later recovery and re-failure therefore behave as if it had been watched all along.
+- **Messages.** `application.sync_failed` and `application.degraded` carry `application` and `namespace` vars and `Lines` with `application.revision_line` (`Var` `revision`). Keys: `application.sync_failed`, `application.degraded`, `application.revision_line` (`Revision: {revision}`).
+- **Config.** `application_watch: {namespace (default argocd), telegram_chat_id (required)}`. The backoff comes from `deployment_watch.reconnect_backoff`, or its defaults when `deployment_watch` is absent. Messages go through the main Telegram client to `application_watch.telegram_chat_id`.
+- **RBAC (homelab, documented only).** A Role and RoleBinding in namespace `argocd` with `get`, `list` and `watch` on `argoproj.io` `applications`, bound to ServiceAccount `automation-hub` in `internal-apps`. The main session writes this in the homelab repo. The implementer does not edit the homelab repo (task 8.5).
+
 ## Decisions
 
 1. **Duplicate messages for bot restarts: resolved in phase 1b.** A restart the bot triggers in a watched namespace sends only the acknowledgement; the watcher sends the one result message. Outside coverage, the bot sends its own result as in phase 1. See Phase 1b, 1b.1.
@@ -234,5 +249,4 @@ A covered restart depends on the watcher. If the watch is disconnected for longe
 
 ## Open questions
 
-5. **Phase 2 multi-source revision.** `status.sync.revisions` is the multi-source field and is a candidate fallback. It is not in the requested order. Confirm against the homelab's ArgoCD version during phase 2.
-6. **Stale spec text.** `bot-command-registry` says placeholders are `%s`, but `default.yaml` and `Catalog.Render` use `{name}`. This change uses `{name}`. The stale text is not fixed here.
+5. **Stale spec text.** `bot-command-registry` says placeholders are `%s`, but `default.yaml` and `Catalog.Render` use `{name}`. This change uses `{name}`. The stale text is not fixed here.

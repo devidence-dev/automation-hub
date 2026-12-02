@@ -61,11 +61,7 @@ func (n *catalogNotifier) Notify(msg Message) error {
 
 	if err := n.messenger.SendHTML(n.chatID, text); err != nil {
 		n.logger.Error("Failed to send watch notification",
-			zap.String("key", msg.Key),
-			zap.String("chat_id", n.chatID),
-			zap.String("namespace", msg.Vars["namespace"]),
-			zap.String("deployment", msg.Vars["deployment"]),
-			zap.Error(err))
+			messageLogFields(msg, zap.String("chat_id", n.chatID), zap.Error(err))...)
 		return fmt.Errorf("send %s: %w", msg.Key, err)
 	}
 	return nil
@@ -86,11 +82,20 @@ func (n *catalogNotifier) checkDeps(msg Message) error {
 }
 
 func (n *catalogNotifier) logError(text string, msg Message, err error) {
-	n.logger.Error(text,
+	n.logger.Error(text, messageLogFields(msg, zap.Error(err))...)
+}
+
+func messageLogFields(msg Message, extra ...zap.Field) []zap.Field {
+	fields := make([]zap.Field, 0, len(extra)+4)
+	fields = append(fields,
 		zap.String("key", msg.Key),
 		zap.String("namespace", msg.Vars["namespace"]),
 		zap.String("deployment", msg.Vars["deployment"]),
-		zap.Error(err))
+	)
+	if app := msg.Vars["application"]; app != "" {
+		fields = append(fields, zap.String("application", app))
+	}
+	return append(fields, extra...)
 }
 
 func (n *catalogNotifier) buildVars(msg Message) (map[string]string, error) {

@@ -847,3 +847,88 @@ func assertRestartOriginAnnotationCase(t *testing.T, tt restartOriginAnnotationC
 		t.Errorf("RestartOriginAnnotation = %q, want %q", cfg.Kubernetes.RestartOriginAnnotation, tt.wantKey)
 	}
 }
+
+type applicationWatchConfigCase struct {
+	name          string
+	yaml          string
+	wantNil       bool
+	wantNamespace string
+	wantChatID    string
+	wantErr       string
+}
+
+func TestApplicationWatchConfig(t *testing.T) {
+	tests := []applicationWatchConfigCase{
+		{
+			name:    "absent section leaves ApplicationWatch nil",
+			yaml:    serverOnly,
+			wantNil: true,
+		},
+		{
+			name:          "default namespace argocd when only telegram_chat_id is set",
+			yaml:          serverOnly + "application_watch:\n  telegram_chat_id: \"123456789\"\n",
+			wantNamespace: "argocd",
+			wantChatID:    "123456789",
+		},
+		{
+			name:          "custom namespace preserved",
+			yaml:          serverOnly + "application_watch:\n  namespace: \"gitops\"\n  telegram_chat_id: \"123456789\"\n",
+			wantNamespace: "gitops",
+			wantChatID:    "123456789",
+		},
+		{
+			name:    "explicit empty namespace rejected",
+			yaml:    serverOnly + "application_watch:\n  namespace: \"\"\n  telegram_chat_id: \"123456789\"\n",
+			wantErr: "application_watch.namespace",
+		},
+		{
+			name:    "missing telegram_chat_id rejected naming key",
+			yaml:    serverOnly + "application_watch:\n  namespace: \"argocd\"\n",
+			wantErr: "application_watch.telegram_chat_id",
+		},
+		{
+			name:    "unknown placeholder {cluster} in application.degraded rejected",
+			yaml:    serverOnly + "application_watch:\n  telegram_chat_id: \"123456789\"\nmessages:\n  application:\n    degraded: \"Degraded {namespace}/{application} on {cluster}{revision_line}\"\n",
+			wantErr: "application.degraded",
+		},
+		{
+			name:          "valid override of application.degraded loads",
+			yaml:          serverOnly + "application_watch:\n  telegram_chat_id: \"123456789\"\nmessages:\n  application:\n    degraded: \"App {application} in {namespace} degraded{revision_line}\"\n",
+			wantNamespace: "argocd",
+			wantChatID:    "123456789",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertApplicationWatchConfigCase(t, tt)
+		})
+	}
+}
+
+func assertApplicationWatchConfigCase(t *testing.T, tt applicationWatchConfigCase) {
+	t.Helper()
+	cfg, err := loadYAML(t, tt.yaml)
+	if tt.wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			t.Fatalf("Load() error = %v, want it to name %s", err, tt.wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if tt.wantNil {
+		if cfg.ApplicationWatch != nil {
+			t.Errorf("ApplicationWatch = %+v, want nil", cfg.ApplicationWatch)
+		}
+		return
+	}
+	if cfg.ApplicationWatch == nil {
+		t.Fatal("ApplicationWatch = nil, want non-nil")
+	}
+	if cfg.ApplicationWatch.Namespace != tt.wantNamespace || cfg.ApplicationWatch.TelegramChatID != tt.wantChatID {
+		t.Errorf("ApplicationWatch = %+v, want namespace=%q chat=%q",
+			cfg.ApplicationWatch, tt.wantNamespace, tt.wantChatID)
+	}
+}

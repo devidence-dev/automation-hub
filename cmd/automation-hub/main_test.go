@@ -736,3 +736,200 @@ func assertWatchNotification(t *testing.T, messenger *captureHTMLMessenger, want
 		t.Errorf("message = %q, want it to contain %q", messenger.texts[0], wantContain)
 	}
 }
+
+type fakeApplicationWatchClient struct {
+	mu             sync.Mutex
+	listCalls      atomic.Int32
+	watchCalls     atomic.Int32
+	listNamespace  string
+	watchNamespace string
+	items          []kube.Application
+	events         []kube.WatchEvent[kube.Application]
+}
+
+func (f *fakeApplicationWatchClient) ListApplications(_ context.Context, namespace string) ([]kube.Application, string, error) {
+	f.mu.Lock()
+	f.listNamespace = namespace
+	f.mu.Unlock()
+	f.listCalls.Add(1)
+	return f.items, "55210", nil
+}
+
+func (f *fakeApplicationWatchClient) WatchApplications(ctx context.Context, namespace, _ string, handle func(kube.WatchEvent[kube.Application])) error {
+	f.mu.Lock()
+	f.watchNamespace = namespace
+	f.mu.Unlock()
+	f.watchCalls.Add(1)
+	for _, ev := range f.events {
+		handle(ev)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type applicationWatchTestCase struct {
+	name            string
+	cfg             *config.Config
+	events          []kube.WatchEvent[kube.Application]
+	wantStarted     bool
+	wantNamespace   string
+	wantChatID      string
+	wantTextContain string
+	wantBackoffMin  time.Duration
+	wantBackoffMax  time.Duration
+}
+
+func TestSetupApplicationWatch(t *testing.T) {
+	cat, err := messages.Load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedItems := []kube.Application{
+		{
+			Namespace:    "argocd",
+			Name:         "media-stack",
+			HealthStatus: "Healthy",
+		},
+	}
+	watchEvents := []kube.WatchEvent[kube.Application]{
+		{
+			Type:            kube.WatchModified,
+			ResourceVersion: "55211",
+			Object: kube.Application{
+				Namespace:    "other-ns",
+				Name:         "ignored-app",
+				HealthStatus: "Degraded",
+			},
+		},
+		{
+			Type:            kube.WatchModified,
+			ResourceVersion: "55212",
+			Object: kube.Application{
+				Namespace:     "argocd",
+				Name:          "media-stack",
+				HealthStatus:  "Degraded",
+				SyncRevisions: []string{"5.3.0", "904c40b82f463f8c749e2914f28bf19e3a15afc3"},
+			},
+		},
+	}
+
+	tests := []applicationWatchTestCase{
+		{
+			name:        "absent section makes no request",
+			cfg:         &config.Config{Catalog: cat},
+			events:      watchEvents,
+			wantStarted: false,
+		},
+		{
+			name: "present section starts watcher with configured chat and deployment_watch backoff",
+			cfg: &config.Config{
+				Catalog: cat,
+				DeploymentWatch: &config.DeploymentWatchConfig{
+					TelegramChatID: "111",
+					ReconnectBackoff: config.ReconnectBackoffConfig{
+						Min: 2 * time.Second,
+						Max: 30 * time.Second,
+					},
+				},
+				ApplicationWatch: &config.ApplicationWatchConfig{
+					Namespace:      "argocd",
+					TelegramChatID: "222333444",
+				},
+			},
+			events:          watchEvents,
+			wantStarted:     true,
+			wantNamespace:   "argocd",
+			wantChatID:      "222333444",
+			wantTextContain: "Revision: 904c40b",
+			wantBackoffMin:  2 * time.Second,
+			wantBackoffMax:  30 * time.Second,
+		},
+		{
+			name: "absent deployment_watch uses default backoff",
+			cfg: &config.Config{
+				Catalog: cat,
+				ApplicationWatch: &config.ApplicationWatchConfig{
+					Namespace:      "argocd",
+					TelegramChatID: "555666777",
+				},
+			},
+			events:          watchEvents,
+			wantStarted:     true,
+			wantNamespace:   "argocd",
+			wantChatID:      "555666777",
+			wantTextContain: "argocd/media-stack",
+			wantBackoffMin:  config.DefaultWatchBackoffMin,
+			wantBackoffMax:  config.DefaultWatchBackoffMax,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runApplicationWatchTestCase(t, tt, seedItems)
+		})
+	}
+}
+
+func runApplicationWatchTestCase(t *testing.T, tt applicationWatchTestCase, seed []kube.Application) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := &fakeApplicationWatchClient{items: seed, events: tt.events}
+	messenger := &captureHTMLMessenger{notify: make(chan struct{}, 1)}
+
+	done := startApplicationWatch(ctx, tt.cfg, client, messenger, zap.NewNop())
+	if !tt.wantStarted {
+		if done != nil {
+			t.Fatal("startApplicationWatch() started a goroutine when disabled")
+		}
+		if client.listCalls.Load() != 0 || client.watchCalls.Load() != 0 {
+			t.Errorf("kube calls = (list=%d, watch=%d), want (0, 0)", client.listCalls.Load(), client.watchCalls.Load())
+		}
+		return
+	}
+	if done == nil {
+		t.Fatal("startApplicationWatch() returned nil when application_watch is configured")
+	}
+
+	backoff := applicationWatchBackoff(tt.cfg)
+	if backoff.Min != tt.wantBackoffMin || backoff.Max != tt.wantBackoffMax {
+		t.Errorf("applicationWatchBackoff() = (%s, %s), want (%s, %s)",
+			backoff.Min, backoff.Max, tt.wantBackoffMin, tt.wantBackoffMax)
+	}
+
+	awaitWatchNotification(t, messenger)
+	cancel()
+	awaitWatchStopped(t, done)
+
+	assertApplicationWatchCalls(t, client, tt.wantNamespace)
+	assertApplicationWatchNotification(t, messenger, tt.wantChatID, tt.wantTextContain)
+}
+
+func assertApplicationWatchCalls(t *testing.T, client *fakeApplicationWatchClient, wantNS string) {
+	t.Helper()
+	if client.listCalls.Load() != 1 || client.watchCalls.Load() != 1 {
+		t.Errorf("kube calls = (list=%d, watch=%d), want (1, 1)", client.listCalls.Load(), client.watchCalls.Load())
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.listNamespace != wantNS || client.watchNamespace != wantNS {
+		t.Errorf("namespaces = (list=%q, watch=%q), want (%q, %q)", client.listNamespace, client.watchNamespace, wantNS, wantNS)
+	}
+}
+
+func assertApplicationWatchNotification(t *testing.T, messenger *captureHTMLMessenger, wantChatID, wantContain string) {
+	t.Helper()
+	messenger.mu.Lock()
+	defer messenger.mu.Unlock()
+	if len(messenger.chatIDs) != 1 || messenger.chatIDs[0] != wantChatID {
+		t.Errorf("notified chats = %v, want [%s]", messenger.chatIDs, wantChatID)
+	}
+	if !strings.Contains(messenger.texts[0], "argocd/media-stack") {
+		t.Errorf("message = %q, want argocd/media-stack", messenger.texts[0])
+	}
+	if wantContain != "" && !strings.Contains(messenger.texts[0], wantContain) {
+		t.Errorf("message = %q, want it to contain %q", messenger.texts[0], wantContain)
+	}
+}

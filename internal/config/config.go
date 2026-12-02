@@ -38,6 +38,8 @@ const (
 	keyDeploymentWatchBackoffMin         = "deployment_watch.reconnect_backoff.min"
 	keyDeploymentWatchBackoffMax         = "deployment_watch.reconnect_backoff.max"
 	keyDeploymentMenuConfirmTimeout      = "deployment_menu.confirm_timeout"
+	keyApplicationWatchNamespace         = "application_watch.namespace"
+	keyApplicationWatchTelegramChatID    = "application_watch.telegram_chat_id"
 )
 
 // Defaults for the values the config may leave out. They keep today's behavior.
@@ -79,7 +81,15 @@ const (
 	DefaultDeploymentMenuPageSize = 20
 )
 
-// Defaults and bounds of deployment_watch and deployment_menu. They apply only when their section is present.
+// Defaults of the watch reconnect backoff. Exported so watchers that share the backoff
+// fall back to the same values when deployment_watch is absent.
+const (
+	DefaultWatchBackoffMin = time.Second
+	DefaultWatchBackoffMax = time.Minute
+)
+
+// Defaults and bounds of deployment_watch, deployment_menu and application_watch.
+// They apply only when their section is present.
 const (
 	defaultRestartOriginAnnotation       = "automation-hub.devidence.dev/restart-origin"
 	maxKubeAnnotationPrefixLen           = 253
@@ -88,8 +98,8 @@ const (
 	defaultDeploymentWatchDebounce       = 10 * time.Second
 	defaultDeploymentWatchRolloutTimeout = 10 * time.Minute
 	defaultDeploymentWatchPollInterval   = 15 * time.Second
-	defaultDeploymentWatchBackoffMin     = time.Second
-	defaultDeploymentWatchBackoffMax     = time.Minute
+	defaultDeploymentWatchBackoffMin     = DefaultWatchBackoffMin
+	defaultDeploymentWatchBackoffMax     = DefaultWatchBackoffMax
 	defaultDeploymentMenuCommand         = "restart"
 	defaultDeploymentMenuColumns         = DefaultDeploymentMenuColumns
 	minDeploymentMenuColumns             = 1
@@ -98,6 +108,7 @@ const (
 	minDeploymentMenuPageSize            = 1
 	maxDeploymentMenuPageSize            = 40
 	defaultDeploymentMenuConfirmTimeout  = 2 * time.Minute
+	defaultApplicationWatchNamespace     = "argocd"
 )
 
 // Defaults of the HTTP settings. Each equals the value the code used before the settings were configurable.
@@ -146,7 +157,9 @@ type Config struct {
 	DeploymentWatch *DeploymentWatchConfig `mapstructure:"deployment_watch"`
 	// DeploymentMenu is nil when the section is absent, which disables the Deployment restart menu command.
 	DeploymentMenu *DeploymentMenuConfig `mapstructure:"deployment_menu"`
-	Hook           []WebhookConfig       `mapstructure:"hook"`
+	// ApplicationWatch is nil when the section is absent, which disables the ArgoCD Application watcher.
+	ApplicationWatch *ApplicationWatchConfig `mapstructure:"application_watch"`
+	Hook             []WebhookConfig         `mapstructure:"hook"`
 	// Messages overrides single keys of the message catalog, with the nested keys of the defaults.
 	Messages map[string]any `mapstructure:"messages"`
 	// Location and Catalog are set by Load from Timezone and Messages.
@@ -307,6 +320,13 @@ type DeploymentMenuConfig struct {
 	Columns        int           `mapstructure:"columns"`
 	PageSize       int           `mapstructure:"page_size"`
 	ConfirmTimeout time.Duration `mapstructure:"confirm_timeout"`
+}
+
+// ApplicationWatchConfig configures the ArgoCD Application sync and health watcher.
+// It is nil when the section is absent, which disables the watcher.
+type ApplicationWatchConfig struct {
+	Namespace      string `mapstructure:"namespace"`
+	TelegramChatID string `mapstructure:"telegram_chat_id"`
 }
 
 // HTTPConfig holds the transport values of one client section. Each section embeds it, so the keys
@@ -599,7 +619,10 @@ func validateBotSections(config *Config) error {
 	if err := validateDeploymentWatch(config.DeploymentWatch); err != nil {
 		return err
 	}
-	return validateDeploymentMenu(config.DeploymentMenu)
+	if err := validateDeploymentMenu(config.DeploymentMenu); err != nil {
+		return err
+	}
+	return validateApplicationWatch(config.ApplicationWatch)
 }
 
 // validateServiceSections checks the dependency report, email, GitHub, restart readiness, HTTP settings and hooks.
@@ -867,6 +890,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.DeploymentMenu != nil {
 		applyDeploymentMenuDefaults(cfg.DeploymentMenu)
 	}
+	if cfg.ApplicationWatch != nil {
+		applyApplicationWatchDefaults(cfg.ApplicationWatch)
+	}
 }
 
 // applyTelegramHTTPDefaults derives the Telegram request and header timeouts from poll_timeout when
@@ -1004,6 +1030,14 @@ func applyDeploymentMenuDefaults(m *DeploymentMenuConfig) {
 	}
 }
 
+// applyApplicationWatchDefaults fills unset application_watch settings using viper.IsSet so
+// an explicit empty namespace reaches validation instead of silently taking the default.
+func applyApplicationWatchDefaults(w *ApplicationWatchConfig) {
+	if !viper.IsSet(keyApplicationWatchNamespace) {
+		w.Namespace = defaultApplicationWatchNamespace
+	}
+}
+
 // validateAllowedNamespaces requires a non-empty YAML list of non-blank namespaces when
 // deployment_watch or deployment_menu is configured.
 func validateAllowedNamespaces(namespaces []string, required bool) error {
@@ -1101,6 +1135,20 @@ func validateDeploymentMenu(m *DeploymentMenuConfig) error {
 			minDeploymentMenuPageSize, maxDeploymentMenuPageSize, m.PageSize)
 	}
 	return requirePositive(namedDuration{keyDeploymentMenuConfirmTimeout, m.ConfirmTimeout})
+}
+
+// validateApplicationWatch checks namespace and telegram_chat_id for application_watch.
+func validateApplicationWatch(w *ApplicationWatchConfig) error {
+	if w == nil {
+		return nil
+	}
+	if strings.TrimSpace(w.Namespace) == "" {
+		return fmt.Errorf("%s must not be empty", keyApplicationWatchNamespace)
+	}
+	if strings.TrimSpace(w.TelegramChatID) == "" {
+		return fmt.Errorf("%s is required", keyApplicationWatchTelegramChatID)
+	}
+	return nil
 }
 
 // validateSchedules parses every non-empty schedule with the scheduler's parser,

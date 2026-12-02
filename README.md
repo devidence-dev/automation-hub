@@ -215,6 +215,26 @@ RBAC (homelab repo, user step): one ClusterRole `automation-hub-deployment-watch
 
 Texts come from `internal/messages/default.yaml` under `watch.*`, `menu.*`, `restart.requested`, and `origin.*` (`watch.started`, `watch.completed`, `watch.failed`, `watch.timed_out`, `watch.origin_line`, `watch.duration_ready_line`, `watch.duration_failed_line`, `watch.image_tag`, `watch.image_change`, `watch.image_separator`, `watch.cause_restart`, `watch.cause_scaled`, `watch.cause_template`, `menu.title`, `menu.deployments`, `menu.namespace_button`, `menu.confirm`, `menu.cancelled`, `menu.empty`, `menu.expired`, `menu.unauthorized`, `menu.failed`, `menu.page`, `menu.button_prev`, `menu.button_next`, `menu.button_yes`, `menu.button_cancel`, `menu.button_back`, `restart.requested`, `origin.command`, `origin.command_user`). Override them under `messages:` as for the bot texts, keeping their `{placeholders}`.
 
+### 🛰️ ArgoCD Application watch
+
+`application_watch` posts a message when an ArgoCD Application in its namespace (default `argocd`) fails a sync (operation phase `Failed` or `Error`) or its health turns `Degraded`. It posts once per failed operation and once per transition into `Degraded`; recovery is not posted. Messages go through the `telegram` bot to `telegram_chat_id`, which is required. Off when omitted. Example:
+
+```yaml
+application_watch:
+  telegram_chat_id: "123456789"
+  # namespace: "argocd"  # optional; default argocd
+```
+
+It needs a Role in that namespace with `get`, `list` and `watch` on `argoproj.io` `applications`, bound to ServiceAccount `automation-hub` in `internal-apps`. Create it in the homelab repo, as for the Deployment RBAC above.
+
+Texts come from `internal/messages/default.yaml` under `application.*`. `revision_line` is left out when no revision is known:
+
+| Key | Placeholders |
+|-----|--------------|
+| `application.sync_failed` | `{namespace}`, `{application}`, `{revision_line}` |
+| `application.degraded` | `{namespace}`, `{application}`, `{revision_line}` |
+| `application.revision_line` | `{revision}` |
+
 ### ⚙️ Bot settings
 
 All bot values are optional. The defaults keep the current behavior:

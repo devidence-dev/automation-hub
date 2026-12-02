@@ -202,11 +202,7 @@ func (w *Watcher[T]) dispatch(msgs []Message) {
 	}
 	for _, msg := range msgs {
 		if err := w.notifier.Notify(msg); err != nil {
-			w.logger.Error("Failed to deliver watch notification",
-				zap.String("key", msg.Key),
-				zap.String("namespace", msg.Vars["namespace"]),
-				zap.String("deployment", msg.Vars["deployment"]),
-				zap.Error(err))
+			w.logger.Error("Failed to deliver watch notification", messageLogFields(msg, zap.Error(err))...)
 		}
 	}
 }

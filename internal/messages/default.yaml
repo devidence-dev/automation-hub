@@ -187,3 +187,7 @@ menu:
   button_yes: "✅ Yes"
   button_cancel: "❌ Cancel"
   button_back: "⬅️ Back"
+application:
+  sync_failed: "❌ <b>ArgoCD sync failed</b> · <code>{namespace}/{application}</code>{revision_line}"
+  degraded: "⚠️ <b>ArgoCD application degraded</b> · <code>{namespace}/{application}</code>{revision_line}"
+  revision_line: "\nRevision: {revision}"

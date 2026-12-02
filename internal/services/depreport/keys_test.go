@@ -20,7 +20,7 @@ func defaultCatalog(t *testing.T) *messages.Catalog {
 	return cat
 }
 
-// ownKeys returns the catalog keys this package shows. Bot, torrent, email routing sync, watch, menu, restart and origin keys belong to other packages.
+// ownKeys returns the catalog keys this package shows. Bot, torrent, email routing sync, watch, menu, restart, origin and application keys belong to other packages.
 func ownKeys(cat *messages.Catalog) []string {
 	var keys []string
 	for _, key := range cat.Keys() {
@@ -32,7 +32,7 @@ func ownKeys(cat *messages.Catalog) []string {
 }
 
 func isForeignKey(key string) bool {
-	for _, prefix := range []string{"bot.", "torrent.", "email_routing_sync.", "watch.", "menu.", "restart.", "origin."} {
+	for _, prefix := range []string{"bot.", "torrent.", "email_routing_sync.", "watch.", "menu.", "restart.", "origin.", "application."} {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}

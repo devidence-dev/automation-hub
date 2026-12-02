@@ -75,6 +75,7 @@ func main() {
 		go workflowBotClient.StartPolling(ctx, botHandler.Handle)
 	}
 	startDeploymentWatch(ctx, cfg, newDeploymentWatchClient(cfg, logger), telegramClient, logger)
+	startApplicationWatch(ctx, cfg, newApplicationWatchClient(cfg, logger), telegramClient, logger)
 
 	srv := newHTTPServer(cfg, telegramClient, logger)
 	startServer(srv, logger)
@@ -179,6 +180,65 @@ func startDeploymentWatch(
 	logger *zap.Logger,
 ) <-chan struct{} {
 	watcher := setupDeploymentWatch(cfg, kubeClient, messenger, logger)
+	if watcher == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.Run(ctx)
+	}()
+	return done
+}
+
+// setupApplicationWatch builds the ArgoCD Application watcher when application_watch is configured.
+// Without the section it returns nil, so no Kubernetes watch request is started.
+func setupApplicationWatch(
+	cfg *config.Config,
+	kubeClient deploywatch.ApplicationClient,
+	messenger deploywatch.HTMLMessenger,
+	logger *zap.Logger,
+) *deploywatch.Watcher[kube.Application] {
+	if cfg.ApplicationWatch == nil || kubeClient == nil {
+		return nil
+	}
+	w := cfg.ApplicationWatch
+	backoff := applicationWatchBackoff(cfg)
+	source := deploywatch.NewFilter(
+		deploywatch.NewKubeApplicationSource(kubeClient, w.Namespace),
+		[]string{w.Namespace},
+		func(a kube.Application) string { return a.Namespace },
+	)
+	reducer := deploywatch.NewApplicationReducer()
+	notifier := deploywatch.NewCatalogNotifier(cfg.Catalog, messenger, w.TelegramChatID, logger)
+	return deploywatch.NewWatcher(source, reducer, notifier, deploywatch.WatcherConfig{
+		BackoffMin: backoff.Min,
+		BackoffMax: backoff.Max,
+	}, logger)
+}
+
+// applicationWatchBackoff returns deployment_watch.reconnect_backoff when deployment_watch
+// is configured, or the default watch backoff bounds otherwise.
+func applicationWatchBackoff(cfg *config.Config) config.ReconnectBackoffConfig {
+	if cfg.DeploymentWatch != nil {
+		return cfg.DeploymentWatch.ReconnectBackoff
+	}
+	return config.ReconnectBackoffConfig{
+		Min: config.DefaultWatchBackoffMin,
+		Max: config.DefaultWatchBackoffMax,
+	}
+}
+
+// startApplicationWatch starts the ArgoCD Application watcher in a goroutine tied to ctx.
+// It returns a channel closed when the goroutine exits, or nil when the watcher is disabled.
+func startApplicationWatch(
+	ctx context.Context,
+	cfg *config.Config,
+	kubeClient deploywatch.ApplicationClient,
+	messenger deploywatch.HTMLMessenger,
+	logger *zap.Logger,
+) <-chan struct{} {
+	watcher := setupApplicationWatch(cfg, kubeClient, messenger, logger)
 	if watcher == nil {
 		return nil
 	}
@@ -309,6 +369,19 @@ func newDeploymentWatchClient(cfg *config.Config, logger *zap.Logger) deploywatc
 	client, err := kube.NewInClusterClient(logger, cfg.Kubernetes.HTTP.Settings(), cfg.Kubernetes.HTTP.MaxResponseBytes)
 	if err != nil {
 		logger.Fatal("Failed to build Kubernetes client for the deployment watch", zap.Error(err))
+	}
+	return client
+}
+
+// newApplicationWatchClient returns the Kubernetes client of the ArgoCD Application watcher, or nil when
+// application_watch is not configured.
+func newApplicationWatchClient(cfg *config.Config, logger *zap.Logger) deploywatch.ApplicationClient {
+	if cfg.ApplicationWatch == nil {
+		return nil
+	}
+	client, err := kube.NewInClusterClient(logger, cfg.Kubernetes.HTTP.Settings(), cfg.Kubernetes.HTTP.MaxResponseBytes)
+	if err != nil {
+		logger.Fatal("Failed to build Kubernetes client for the application watch", zap.Error(err))
 	}
 	return client
 }
