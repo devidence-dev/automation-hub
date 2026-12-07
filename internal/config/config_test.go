@@ -600,8 +600,8 @@ func assertDefaultsApplied(t *testing.T, content string) {
 		t.Fatal("DeploymentWatch = nil")
 	}
 	if w.Debounce != 10*time.Second || w.RolloutTimeout != 10*time.Minute || w.PollInterval != 15*time.Second ||
-		w.ReconnectBackoff.Min != time.Second || w.ReconnectBackoff.Max != time.Minute {
-		t.Errorf("DeploymentWatch defaults = %+v, want 10s/10m/15s/1s..1m", w)
+		w.ReconnectBackoff.Min != time.Second || w.ReconnectBackoff.Max != time.Minute || w.GroupWindow != 5*time.Minute {
+		t.Errorf("DeploymentWatch defaults = %+v, want 10s/10m/15s/1s..1m/5m", w)
 	}
 	m := cfg.DeploymentMenu
 	if m == nil {
@@ -627,6 +627,67 @@ func assertDeploymentLoad(t *testing.T, content, wantErr string) {
 	}
 	if err == nil || !strings.Contains(err.Error(), wantErr) {
 		t.Errorf("Load() error = %v, want it to name %s", err, wantErr)
+	}
+}
+
+func TestDeploymentWatchGroupWindowDefault(t *testing.T) {
+	const base = serverOnly + "kubernetes:\n  allowed_namespaces: [\"internal-apps\"]\ndeployment_watch:\n  telegram_chat_id: \"123456789\"\n"
+
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "unset defaults to 5m", extra: "", want: 5 * time.Minute},
+		{name: "custom 2m", extra: "  group_window: \"2m\"\n", want: 2 * time.Minute},
+		{name: "explicit 0s kept as zero", extra: "  group_window: \"0s\"\n", want: 0},
+		{name: "unitless integer fails", extra: "  group_window: 5\n", wantErr: "deployment_watch.group_window"},
+		{name: "string without unit fails", extra: "  group_window: \"5\"\n", wantErr: "deployment_watch.group_window"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertGroupWindowLoad(t, base+tt.extra, tt.want, tt.wantErr)
+		})
+	}
+}
+
+func TestDeploymentWatchGroupWindowValidation(t *testing.T) {
+	const base = serverOnly + "kubernetes:\n  allowed_namespaces: [\"internal-apps\"]\ndeployment_watch:\n  telegram_chat_id: \"123456789\"\n"
+
+	tests := []struct {
+		name    string
+		extra   string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "negative fails naming key", extra: "  group_window: \"-1m\"\n", wantErr: "deployment_watch.group_window"},
+		{name: "zero passes", extra: "  group_window: \"0s\"\n", want: 0},
+		{name: "positive passes", extra: "  group_window: \"1m\"\n", want: time.Minute},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertGroupWindowLoad(t, base+tt.extra, tt.want, tt.wantErr)
+		})
+	}
+}
+
+func assertGroupWindowLoad(t *testing.T, content string, want time.Duration, wantErr string) {
+	t.Helper()
+	cfg, err := loadYAML(t, content)
+	if wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("Load() error = %v, want one naming %s", err, wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+	if cfg.DeploymentWatch.GroupWindow != want {
+		t.Errorf("GroupWindow = %s, want %s", cfg.DeploymentWatch.GroupWindow, want)
 	}
 }
 

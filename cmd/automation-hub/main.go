@@ -145,7 +145,7 @@ func hasBotCommands(cfg *config.Config) bool {
 func setupDeploymentWatch(
 	cfg *config.Config,
 	kubeClient deploywatch.DeploymentClient,
-	messenger deploywatch.HTMLMessenger,
+	messenger deploywatch.HTMLPublisher,
 	logger *zap.Logger,
 ) *deploywatch.Watcher[kube.Deployment] {
 	if cfg.DeploymentWatch == nil || kubeClient == nil {
@@ -162,12 +162,32 @@ func setupDeploymentWatch(
 		RolloutTimeout:   w.RolloutTimeout,
 		OriginAnnotation: cfg.Kubernetes.RestartOriginAnnotation,
 	})
-	notifier := deploywatch.NewCatalogNotifier(cfg.Catalog, messenger, w.TelegramChatID, logger)
+	notifier := newDeploymentNotifier(w, cfg.Catalog, messenger, logger)
 	return deploywatch.NewWatcher(source, reducer, notifier, deploywatch.WatcherConfig{
 		PollInterval: w.PollInterval,
 		BackoffMin:   w.ReconnectBackoff.Min,
 		BackoffMax:   w.ReconnectBackoff.Max,
 	}, logger)
+}
+
+// newDeploymentNotifier returns the grouping notifier when w.GroupWindow is positive, and the
+// plain CatalogNotifier otherwise.
+func newDeploymentNotifier(
+	w *config.DeploymentWatchConfig,
+	catalog deploywatch.CatalogRenderer,
+	publisher deploywatch.HTMLPublisher,
+	logger *zap.Logger,
+) deploywatch.Notifier {
+	base := deploywatch.NewCatalogNotifier(catalog, publisher, w.TelegramChatID, logger)
+	if w.GroupWindow > 0 {
+		return deploywatch.NewGroupingNotifier(base, publisher, deploywatch.GroupingConfig{
+			ChatID:  w.TelegramChatID,
+			Window:  w.GroupWindow,
+			MaxHold: w.RolloutTimeout + w.PollInterval,
+			Logger:  logger,
+		})
+	}
+	return base
 }
 
 // startDeploymentWatch starts the Deployment rollout watcher in a goroutine tied to ctx.
@@ -176,7 +196,7 @@ func startDeploymentWatch(
 	ctx context.Context,
 	cfg *config.Config,
 	kubeClient deploywatch.DeploymentClient,
-	messenger deploywatch.HTMLMessenger,
+	messenger deploywatch.HTMLPublisher,
 	logger *zap.Logger,
 ) <-chan struct{} {
 	watcher := setupDeploymentWatch(cfg, kubeClient, messenger, logger)
@@ -196,7 +216,7 @@ func startDeploymentWatch(
 func setupApplicationWatch(
 	cfg *config.Config,
 	kubeClient deploywatch.ApplicationClient,
-	messenger deploywatch.HTMLMessenger,
+	messenger deploywatch.HTMLPublisher,
 	logger *zap.Logger,
 ) *deploywatch.Watcher[kube.Application] {
 	if cfg.ApplicationWatch == nil || kubeClient == nil {
@@ -235,7 +255,7 @@ func startApplicationWatch(
 	ctx context.Context,
 	cfg *config.Config,
 	kubeClient deploywatch.ApplicationClient,
-	messenger deploywatch.HTMLMessenger,
+	messenger deploywatch.HTMLPublisher,
 	logger *zap.Logger,
 ) <-chan struct{} {
 	watcher := setupApplicationWatch(cfg, kubeClient, messenger, logger)

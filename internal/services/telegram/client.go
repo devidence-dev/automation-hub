@@ -2,8 +2,10 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -68,6 +70,9 @@ func newClientWithBot(cfg Config, bot *tgbotapi.BotAPI, sleep func(time.Duration
 // MaxCallbackDataBytes is Telegram's byte limit for inline button callback_data.
 const MaxCallbackDataBytes = 64
 
+// telegramErrNotModified is Telegram's error description fragment when an edit leaves a message unchanged.
+const telegramErrNotModified = "message is not modified"
+
 // LinkButton is an inline button that opens URL.
 type LinkButton struct{ Text, URL string }
 
@@ -81,7 +86,42 @@ func (c *Client) SendMessage(chatID, message string) error {
 
 // SendHTML sends a message with HTML parse mode. The caller must escape variable text.
 func (c *Client) SendHTML(chatID, message string) error {
-	return c.sendText(chatID, message, tgbotapi.ModeHTML)
+	_, err := c.SendHTMLMessage(chatID, message)
+	return err
+}
+
+// SendHTMLMessage sends a message with HTML parse mode and returns Telegram's message ID.
+// The caller must escape variable text.
+func (c *Client) SendHTMLMessage(chatID, message string) (int, error) {
+	if !c.ready() {
+		return 0, nil
+	}
+	id, err := resolveChat(chatID)
+	if err != nil {
+		return 0, err
+	}
+	msg := tgbotapi.NewMessage(id, message)
+	msg.ParseMode = tgbotapi.ModeHTML
+	sent, err := c.sendMessage(chatID, msg)
+	if err != nil {
+		return 0, err
+	}
+	return sent.MessageID, nil
+}
+
+// EditHTML updates the HTML text of messageID in chatID without setting a reply markup.
+// The caller must escape variable text.
+func (c *Client) EditHTML(chatID string, messageID int, text string) error {
+	if !c.ready() {
+		return nil
+	}
+	id, err := resolveChat(chatID)
+	if err != nil {
+		return err
+	}
+	edit := tgbotapi.NewEditMessageText(id, messageID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
+	return c.send(chatID, edit)
 }
 
 // SendHTMLButtons sends a message with HTML parse mode and a row of URL buttons under it.
@@ -239,10 +279,14 @@ func resolveChat(chatID string) (int64, error) {
 }
 
 // send hands chattable to a per-call copy of the retrying sender, whose logs carry chatID, and
-// logs the outcome for chatID.
+// logs the outcome for chatID. A "message is not modified" answer is treated as success.
 func (c *Client) send(chatID string, chattable tgbotapi.Chattable) error {
 	retrier := c.retrier.withLogger(c.logger.With(zap.String("chatID", chatID)))
 	if _, err := retrier.Request(chattable); err != nil {
+		if isMessageNotModified(err) {
+			c.logger.Debug("Telegram message is not modified", zap.String("chatID", chatID))
+			return nil
+		}
 		c.logger.Error("Failed to send Telegram message",
 			zap.String("chatID", chatID),
 			zap.Error(err))
@@ -250,6 +294,27 @@ func (c *Client) send(chatID string, chattable tgbotapi.Chattable) error {
 	}
 	c.logger.Info("Telegram message sent successfully", zap.String("chatID", chatID))
 	return nil
+}
+
+// sendMessage hands chattable to a per-call copy of the retrying sender via Send, logs the
+// outcome for chatID, and returns the Telegram message from the response.
+func (c *Client) sendMessage(chatID string, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
+	retrier := c.retrier.withLogger(c.logger.With(zap.String("chatID", chatID)))
+	msg, err := retrier.Send(chattable)
+	if err != nil {
+		c.logger.Error("Failed to send Telegram message",
+			zap.String("chatID", chatID),
+			zap.Error(err))
+		return tgbotapi.Message{}, err
+	}
+	c.logger.Info("Telegram message sent successfully", zap.String("chatID", chatID))
+	return msg, nil
+}
+
+// isMessageNotModified reports whether err wraps Telegram's "message is not modified" error.
+func isMessageNotModified(err error) bool {
+	var apiErr *tgbotapi.Error
+	return errors.As(err, &apiErr) && strings.Contains(apiErr.Message, telegramErrNotModified)
 }
 
 // SetMyCommands synchronizes the command menu displayed by Telegram clients.

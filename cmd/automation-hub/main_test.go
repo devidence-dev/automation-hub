@@ -21,6 +21,7 @@ import (
 	"automation-hub/internal/config"
 	"automation-hub/internal/handlers"
 	"automation-hub/internal/messages"
+	"automation-hub/internal/services/deploywatch"
 	"automation-hub/internal/services/kube"
 )
 
@@ -504,13 +505,17 @@ type captureHTMLMessenger struct {
 	mu      sync.Mutex
 	chatIDs []string
 	texts   []string
+	edits   int
+	nextID  int
 	notify  chan struct{}
 }
 
-func (m *captureHTMLMessenger) SendHTML(chatID, message string) error {
+func (m *captureHTMLMessenger) SendHTMLMessage(chatID, message string) (int, error) {
 	m.mu.Lock()
 	m.chatIDs = append(m.chatIDs, chatID)
 	m.texts = append(m.texts, message)
+	m.nextID++
+	id := m.nextID
 	m.mu.Unlock()
 	if m.notify != nil {
 		select {
@@ -518,6 +523,13 @@ func (m *captureHTMLMessenger) SendHTML(chatID, message string) error {
 		default:
 		}
 	}
+	return id, nil
+}
+
+func (m *captureHTMLMessenger) EditHTML(string, int, string) error {
+	m.mu.Lock()
+	m.edits++
+	m.mu.Unlock()
 	return nil
 }
 
@@ -931,5 +943,85 @@ func assertApplicationWatchNotification(t *testing.T, messenger *captureHTMLMess
 	}
 	if wantContain != "" && !strings.Contains(messenger.texts[0], wantContain) {
 		t.Errorf("message = %q, want it to contain %q", messenger.texts[0], wantContain)
+	}
+}
+
+func TestNewDeploymentNotifier(t *testing.T) {
+	cat, err := messages.Load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		groupWindow time.Duration
+		wantPlain   bool
+		wantSends   int
+		wantEdits   int
+	}{
+		{
+			name:        "zero window returns plain CatalogNotifier",
+			groupWindow: 0,
+			wantPlain:   true,
+			wantSends:   2,
+			wantEdits:   0,
+		},
+		{
+			name:        "positive window returns grouping notifier",
+			groupWindow: 5 * time.Minute,
+			wantPlain:   false,
+			wantSends:   1,
+			wantEdits:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertDeploymentNotifierSelection(t, cat, tt.groupWindow, tt.wantPlain, tt.wantSends, tt.wantEdits)
+		})
+	}
+}
+
+func assertDeploymentNotifierSelection(
+	t *testing.T,
+	cat *messages.Catalog,
+	groupWindow time.Duration,
+	wantPlain bool,
+	wantSends, wantEdits int,
+) {
+	t.Helper()
+	pub := &captureHTMLMessenger{}
+	w := &config.DeploymentWatchConfig{
+		TelegramChatID: "123456789",
+		GroupWindow:    groupWindow,
+		RolloutTimeout: 10 * time.Minute,
+	}
+	notifier := newDeploymentNotifier(w, cat, pub, zap.NewNop())
+
+	_, isPlain := notifier.(*deploywatch.CatalogNotifier)
+	if isPlain != wantPlain {
+		t.Errorf("notifier is *CatalogNotifier = %v, want %v", isPlain, wantPlain)
+	}
+
+	for _, deploy := range []string{"app-a", "app-b"} {
+		msg := deploywatch.Message{
+			Key: deploywatch.KeyWatchCompleted,
+			Vars: map[string]string{
+				"namespace":  "apps",
+				"deployment": deploy,
+				"revision":   "1",
+			},
+			Images: []deploywatch.Item{{Key: deploywatch.KeyWatchImageTag, Vars: map[string]string{"tag": "v1"}}},
+			Lines: []deploywatch.OptionalLine{
+				{Placeholder: "origin_line", Key: deploywatch.KeyWatchOriginLine, Var: "origin"},
+				{Placeholder: "duration_line", Key: deploywatch.KeyWatchDurationReadyLine, Var: "duration"},
+			},
+		}
+		if err := notifier.Notify(msg); err != nil {
+			t.Fatalf("Notify(%s) error = %v", deploy, err)
+		}
+	}
+	if len(pub.texts) != wantSends || pub.edits != wantEdits {
+		t.Errorf("sends=%d edits=%d, want sends=%d edits=%d", len(pub.texts), pub.edits, wantSends, wantEdits)
 	}
 }

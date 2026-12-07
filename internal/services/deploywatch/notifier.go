@@ -8,10 +8,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// HTMLMessenger sends HTML-formatted messages to Telegram.
+// HTMLPublisher sends and edits HTML-formatted messages in Telegram.
 // *telegram.Client implements this interface.
-type HTMLMessenger interface {
-	SendHTML(chatID, message string) error
+type HTMLPublisher interface {
+	SendHTMLMessage(chatID, text string) (int, error)
+	EditHTML(chatID string, messageID int, text string) error
 }
 
 // CatalogRenderer renders a message catalog key with placeholder values.
@@ -20,68 +21,86 @@ type CatalogRenderer interface {
 	Render(key string, vars map[string]string) (string, error)
 }
 
-type catalogNotifier struct {
+// CatalogNotifier renders Messages through a CatalogRenderer and publishes them via HTMLPublisher.
+type CatalogNotifier struct {
 	catalog   CatalogRenderer
-	messenger HTMLMessenger
+	publisher HTMLPublisher
 	chatID    string
 	logger    *zap.Logger
 }
 
-// NewCatalogNotifier returns a Notifier that drops empty vars, HTML-escapes remaining values,
-// renders msg through catalog, and sends it to chatID via messenger.
-func NewCatalogNotifier(catalog CatalogRenderer, messenger HTMLMessenger, chatID string, logger *zap.Logger) Notifier {
+// NewCatalogNotifier returns a CatalogNotifier that drops empty vars, HTML-escapes remaining values,
+// renders msg through catalog, and sends it to chatID via publisher.
+func NewCatalogNotifier(catalog CatalogRenderer, publisher HTMLPublisher, chatID string, logger *zap.Logger) *CatalogNotifier {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &catalogNotifier{
+	return &CatalogNotifier{
 		catalog:   catalog,
-		messenger: messenger,
+		publisher: publisher,
 		chatID:    chatID,
 		logger:    logger,
 	}
 }
 
-// Notify renders msg and delivers it via HTMLMessenger. Render or send failures are logged
-// with the Deployment name and namespace and returned so the watcher loop can isolate them.
-func (n *catalogNotifier) Notify(msg Message) error {
-	if err := n.checkDeps(msg); err != nil {
-		return err
+// Render builds escaped placeholder values and renders msg through the catalog without performing I/O.
+func (n *CatalogNotifier) Render(msg Message) (string, error) {
+	if n.catalog == nil {
+		err := errors.New("message catalog is nil")
+		n.logError("Failed to render watch message", msg, err)
+		return "", err
 	}
-
 	vars, err := n.buildVars(msg)
 	if err != nil {
 		n.logError("Failed to render watch message", msg, err)
-		return fmt.Errorf("render %s: %w", msg.Key, err)
+		return "", fmt.Errorf("render %s: %w", msg.Key, err)
 	}
 	text, err := n.catalog.Render(msg.Key, vars)
 	if err != nil {
 		n.logError("Failed to render watch message", msg, err)
-		return fmt.Errorf("render %s: %w", msg.Key, err)
+		return "", fmt.Errorf("render %s: %w", msg.Key, err)
 	}
+	return text, nil
+}
 
-	if err := n.messenger.SendHTML(n.chatID, text); err != nil {
+// Fragment renders a catalog key with raw vars and no HTML escaping, for composing summary changes
+// before the outer Render escapes them once.
+func (n *CatalogNotifier) Fragment(key string, vars map[string]string) (string, error) {
+	if n.catalog == nil {
+		return "", errors.New("message catalog is nil")
+	}
+	return n.catalog.Render(key, vars)
+}
+
+// Publish renders msg and delivers it via HTMLPublisher, returning the Telegram message ID.
+// Render or send failures are logged with the Deployment name and namespace and returned so the
+// watcher loop can isolate them.
+func (n *CatalogNotifier) Publish(msg Message) (int, error) {
+	text, err := n.Render(msg)
+	if err != nil {
+		return 0, err
+	}
+	if n.publisher == nil {
+		err := errors.New("telegram publisher is nil")
+		n.logError("Failed to send watch notification", msg, err)
+		return 0, err
+	}
+	id, err := n.publisher.SendHTMLMessage(n.chatID, text)
+	if err != nil {
 		n.logger.Error("Failed to send watch notification",
 			messageLogFields(msg, zap.String("chat_id", n.chatID), zap.Error(err))...)
-		return fmt.Errorf("send %s: %w", msg.Key, err)
+		return 0, fmt.Errorf("send %s: %w", msg.Key, err)
 	}
-	return nil
+	return id, nil
 }
 
-func (n *catalogNotifier) checkDeps(msg Message) error {
-	if n.catalog == nil {
-		err := errors.New("message catalog is nil")
-		n.logError("Failed to render watch message", msg, err)
-		return err
-	}
-	if n.messenger == nil {
-		err := errors.New("telegram messenger is nil")
-		n.logError("Failed to send watch notification", msg, err)
-		return err
-	}
-	return nil
+// Notify renders msg and delivers it via HTMLPublisher, discarding the returned message ID.
+func (n *CatalogNotifier) Notify(msg Message) error {
+	_, err := n.Publish(msg)
+	return err
 }
 
-func (n *catalogNotifier) logError(text string, msg Message, err error) {
+func (n *CatalogNotifier) logError(text string, msg Message, err error) {
 	n.logger.Error(text, messageLogFields(msg, zap.Error(err))...)
 }
 
@@ -98,7 +117,7 @@ func messageLogFields(msg Message, extra ...zap.Field) []zap.Field {
 	return append(fields, extra...)
 }
 
-func (n *catalogNotifier) buildVars(msg Message) (map[string]string, error) {
+func (n *CatalogNotifier) buildVars(msg Message) (map[string]string, error) {
 	vars := escapeVars(dropEmptyVars(msg.Vars))
 	delete(vars, "images")
 	if err := n.applyImages(vars, msg.Images); err != nil {
@@ -113,7 +132,7 @@ func (n *catalogNotifier) buildVars(msg Message) (map[string]string, error) {
 	return vars, nil
 }
 
-func (n *catalogNotifier) applyImages(vars map[string]string, items []Item) error {
+func (n *CatalogNotifier) applyImages(vars map[string]string, items []Item) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -135,7 +154,7 @@ func (n *catalogNotifier) applyImages(vars map[string]string, items []Item) erro
 	return nil
 }
 
-func (n *catalogNotifier) applyCauses(vars map[string]string, items []Item) error {
+func (n *CatalogNotifier) applyCauses(vars map[string]string, items []Item) error {
 	if len(items) == 0 {
 		vars["causes"] = ""
 		return nil
@@ -148,7 +167,7 @@ func (n *catalogNotifier) applyCauses(vars map[string]string, items []Item) erro
 	return nil
 }
 
-func (n *catalogNotifier) renderItems(items []Item) ([]string, error) {
+func (n *CatalogNotifier) renderItems(items []Item) ([]string, error) {
 	parts := make([]string, 0, len(items))
 	for _, item := range items {
 		rendered, err := n.catalog.Render(item.Key, escapeVars(dropEmptyVars(item.Vars)))
@@ -162,7 +181,7 @@ func (n *catalogNotifier) renderItems(items []Item) ([]string, error) {
 	return parts, nil
 }
 
-func (n *catalogNotifier) applyLines(vars map[string]string, lines []OptionalLine) error {
+func (n *CatalogNotifier) applyLines(vars map[string]string, lines []OptionalLine) error {
 	for _, line := range lines {
 		val, ok := vars[line.Var]
 		if !ok {

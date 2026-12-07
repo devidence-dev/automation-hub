@@ -1021,3 +1021,243 @@ func checkInlineParseModeHTML(t *testing.T, form url.Values) {
 		t.Errorf("parse_mode = %q, want %q", got, tgbotapi.ModeHTML)
 	}
 }
+
+type sendHTMLMessageCase struct {
+	name         string
+	useNilClient bool
+	chatID       string
+	status       int
+	description  string
+	respID       int
+	wantID       int
+	wantErr      bool
+	wantRequests int32
+}
+
+func TestSendHTMLMessageReturnsID(t *testing.T) {
+	tests := []sendHTMLMessageCase{
+		{
+			name:         "success returns message_id from API response",
+			chatID:       "123456789",
+			respID:       77,
+			wantID:       77,
+			wantRequests: 1,
+		},
+		{
+			name:         "API 400 returns error",
+			chatID:       "123456789",
+			status:       http.StatusBadRequest,
+			description:  "Bad Request: can't parse entities",
+			wantErr:      true,
+			wantRequests: 1,
+		},
+		{
+			name:         "invalid chat ID returns error without request",
+			chatID:       "not-a-number",
+			wantErr:      true,
+			wantRequests: 0,
+		},
+		{
+			name:         "nil client returns 0, nil",
+			useNilClient: true,
+			chatID:       "123456789",
+			wantID:       0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runSendHTMLMessageCase(t, tt)
+		})
+	}
+}
+
+func runSendHTMLMessageCase(t *testing.T, tt sendHTMLMessageCase) {
+	t.Helper()
+	if tt.useNilClient {
+		var nilClient *Client
+		id, err := nilClient.SendHTMLMessage(tt.chatID, "<b>hi</b>")
+		if id != tt.wantID || err != nil {
+			t.Fatalf("SendHTMLMessage() = (%d, %v), want (%d, nil)", id, err, tt.wantID)
+		}
+		return
+	}
+
+	var requests atomic.Int32
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+			return
+		}
+		requests.Add(1)
+		if tt.status != 0 {
+			writeTelegramError(w, tt.status, tt.status, tt.description)
+			return
+		}
+		writeTelegramResponse(w, map[string]interface{}{
+			"message_id": tt.respID,
+			"date":       1,
+			"chat":       map[string]interface{}{"id": 123456789, "type": "private"},
+		})
+	})
+
+	id, err := client.SendHTMLMessage(tt.chatID, "<b>hi</b>")
+	if (err != nil) != tt.wantErr {
+		t.Fatalf("SendHTMLMessage() error = %v, wantErr %v", err, tt.wantErr)
+	}
+	if id != tt.wantID {
+		t.Errorf("SendHTMLMessage() id = %d, want %d", id, tt.wantID)
+	}
+	if got := requests.Load(); got != tt.wantRequests {
+		t.Errorf("sendMessage requests = %d, want %d", got, tt.wantRequests)
+	}
+}
+
+func TestEditHTMLSendsPlainHTML(t *testing.T) {
+	tests := []inlineKeyboardCase{
+		{
+			name: "EditHTML sends message_id, HTML parse_mode and no reply_markup",
+			call: func(c *Client) error {
+				return c.EditHTML("123456789", 42, "<b>Summary</b>")
+			},
+			wantMethod: "editMessageText",
+			checkForm:  checkEditHTMLForm,
+		},
+		{
+			name: "EditHTML rejects invalid chat ID without request",
+			call: func(c *Client) error {
+				return c.EditHTML("not-a-number", 42, "<b>Summary</b>")
+			},
+			wantErr: "invalid chat ID",
+		},
+		{
+			name:         "nil client EditHTML returns nil",
+			useNilClient: true,
+			call: func(c *Client) error {
+				return c.EditHTML("123456789", 42, "<b>Summary</b>")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runInlineKeyboardCase(t, tt)
+		})
+	}
+}
+
+func checkEditHTMLForm(t *testing.T, form url.Values) {
+	t.Helper()
+	if form.Get("chat_id") != "123456789" || form.Get("message_id") != "42" || form.Get("text") != "<b>Summary</b>" {
+		t.Errorf("unexpected form: %v", form)
+	}
+	if got := form.Get("parse_mode"); got != tgbotapi.ModeHTML {
+		t.Errorf("parse_mode = %q, want %q", got, tgbotapi.ModeHTML)
+	}
+	if raw, present := form["reply_markup"]; present {
+		t.Errorf("reply_markup = %q, want none", raw)
+	}
+}
+
+func TestEditHTMLNotModifiedIsNil(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+			return
+		}
+		writeTelegramError(w, http.StatusBadRequest, http.StatusBadRequest,
+			"Bad Request: message is not modified: specified new message content")
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := testConfig()
+	cfg.Logger = zap.New(core)
+	client := newClient(cfg, server.Client(), server.URL+"/bot%s/%s", noSleep)
+
+	if err := client.EditHTML("123456789", 42, "<b>Same</b>"); err != nil {
+		t.Fatalf("EditHTML() error = %v, want nil", err)
+	}
+	if got := logs.FilterLevelExact(zap.ErrorLevel).Len(); got != 0 {
+		t.Errorf("error log count = %d, want 0", got)
+	}
+	if got := logs.FilterLevelExact(zap.DebugLevel).Len(); got == 0 {
+		t.Error("expected debug log for message is not modified, got none")
+	}
+}
+
+type editHTMLErrorCase struct {
+	name         string
+	serve        func(attempt int32, w http.ResponseWriter)
+	wantErr      bool
+	wantAttempts int32
+	wantWaits    int
+}
+
+func TestEditHTMLReturnsOtherErrors(t *testing.T) {
+	tests := []editHTMLErrorCase{
+		{
+			name: "400 message to edit not found returns error without retry",
+			serve: func(_ int32, w http.ResponseWriter) {
+				writeTelegramError(w, http.StatusBadRequest, http.StatusBadRequest, "Bad Request: message to edit not found")
+			},
+			wantErr:      true,
+			wantAttempts: 1,
+			wantWaits:    0,
+		},
+		{
+			name: "429 is retried and succeeds",
+			serve: func(attempt int32, w http.ResponseWriter) {
+				if attempt == 1 {
+					writeTelegramRateLimit(w, 1)
+					return
+				}
+				writeTelegramResponse(w, map[string]interface{}{"message_id": 42, "date": 1, "chat": map[string]interface{}{"id": 123, "type": "private"}})
+			},
+			wantErr:      false,
+			wantAttempts: 2,
+			wantWaits:    1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runEditHTMLErrorCase(t, tt)
+		})
+	}
+}
+
+func runEditHTMLErrorCase(t *testing.T, tt editHTMLErrorCase) {
+	t.Helper()
+	var attempts atomic.Int32
+	rec := &sleepRecorder{}
+	client := newTestClientWithSleep(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+			return
+		}
+		tt.serve(attempts.Add(1), w)
+	}, rec.sleep)
+
+	err := client.EditHTML("123", 42, "<b>Updated</b>")
+	if (err != nil) != tt.wantErr {
+		t.Fatalf("EditHTML() error = %v, wantErr %v", err, tt.wantErr)
+	}
+	if got := attempts.Load(); got != tt.wantAttempts {
+		t.Errorf("editMessageText attempts = %d, want %d", got, tt.wantAttempts)
+	}
+	if len(rec.waits) != tt.wantWaits {
+		t.Errorf("waits = %v, want %d wait(s)", rec.waits, tt.wantWaits)
+	}
+}
+
+func writeTelegramRateLimit(w http.ResponseWriter, retryAfter int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":          false,
+		"error_code":  http.StatusTooManyRequests,
+		"description": "Too Many Requests: retry after 1",
+		"parameters":  map[string]interface{}{"retry_after": retryAfter},
+	})
+}

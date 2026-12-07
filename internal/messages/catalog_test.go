@@ -297,6 +297,18 @@ func TestCatalogRejectsUnknownPlaceholder(t *testing.T) {
 			wantKey: "menu.page",
 			wantPH:  "{extra}",
 		},
+		{
+			name: "watch.summary.completed with {pod}",
+			overrides: map[string]any{
+				"watch": map[string]any{
+					"summary": map[string]any{
+						"completed": "OK {target}{changes_part}{duration_part} {pod}",
+					},
+				},
+			},
+			wantKey: "watch.summary.completed",
+			wantPH:  "{pod}",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -508,4 +520,123 @@ func TestWatchCauseKeys(t *testing.T) {
 			"watch": map[string]any{"cause_scaled": "\n📈 Scaled {from} → {to} {pod}"},
 		}, "watch.cause_scaled", "{pod}")
 	})
+}
+
+func TestSummaryTextsRender(t *testing.T) {
+	cat := mustLoad(t, nil)
+	completedPart := mustRender(t, cat, "watch.summary.completed_part", map[string]string{"completed": "4"})
+	inProgressPart := mustRender(t, cat, "watch.summary.in_progress_part", map[string]string{"in_progress": "1"})
+	failedPart := mustRender(t, cat, "watch.summary.failed_part", map[string]string{"failed": "1"})
+	timedOutPart := mustRender(t, cat, "watch.summary.timed_out_part", map[string]string{"timed_out": "2"})
+	changesPart := mustRender(t, cat, "watch.summary.changes_part", map[string]string{"changes": "v1.0.0 → v1.0.1"})
+	durationPart := mustRender(t, cat, "watch.summary.duration_part", map[string]string{"duration": "4s"})
+
+	tests := []struct {
+		name string
+		key  string
+		vars map[string]string
+		want string
+	}{
+		{
+			name: "header with all four counts",
+			key:  "watch.summary.header",
+			vars: map[string]string{
+				"total":            "8",
+				"completed_part":   completedPart,
+				"in_progress_part": inProgressPart,
+				"failed_part":      failedPart,
+				"timed_out_part":   timedOutPart,
+			},
+			want: "📦 Rollouts · 8 apps · ✅ 4 · 🔄 1 · ❌ 1 · ⏱️ 2\n",
+		},
+		{
+			name: "header with zero counts omits their parts",
+			key:  "watch.summary.header",
+			vars: map[string]string{
+				"total":            "4",
+				"completed_part":   completedPart,
+				"in_progress_part": "",
+				"failed_part":      "",
+				"timed_out_part":   "",
+			},
+			want: "📦 Rollouts · 4 apps · ✅ 4\n",
+		},
+		{
+			name: "completed line with duration",
+			key:  "watch.summary.completed",
+			vars: map[string]string{
+				"target":        "infrastructure/adguardhome",
+				"changes_part":  changesPart,
+				"duration_part": durationPart,
+			},
+			want: "✅ infrastructure/adguardhome  v1.0.0 → v1.0.1 · 4s",
+		},
+		{
+			name: "completed line without duration",
+			key:  "watch.summary.completed",
+			vars: map[string]string{
+				"target":        "infrastructure/adguardhome",
+				"changes_part":  changesPart,
+				"duration_part": "",
+			},
+			want: "✅ infrastructure/adguardhome  v1.0.0 → v1.0.1",
+		},
+		{
+			name: "started line with empty changes shows no separator",
+			key:  "watch.summary.started",
+			vars: map[string]string{
+				"target":       "infrastructure/github-runner",
+				"changes_part": "",
+			},
+			want: "🔄 infrastructure/github-runner",
+		},
+		{
+			name: "cause and separator fragments",
+			key:  "watch.summary.cause_scaled",
+			vars: map[string]string{"from": "1", "to": "2"},
+			want: "📈 1 → 2",
+		},
+		{name: "cause restart icon", key: "watch.summary.cause_restart", want: "🔁"},
+		{name: "cause template icon", key: "watch.summary.cause_template", want: "🧩"},
+		{name: "icon separator", key: "watch.summary.icon_separator", want: " "},
+		{name: "segment separator", key: "watch.summary.segment_separator", want: " · "},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRender(t, cat, tt.key, tt.vars, tt.want)
+		})
+	}
+
+	t.Run("header optional line placeholders accepted in override", func(t *testing.T) {
+		overridden := mustLoad(t, map[string]any{
+			"watch": map[string]any{
+				"summary": map[string]any{
+					"header":    "Rollouts ({total}){completed_part}{in_progress_part}{failed_part}{timed_out_part}\n",
+					"completed": "OK {target}{changes_part}{duration_part}",
+				},
+			},
+		})
+		assertRender(t, overridden, "watch.summary.header", map[string]string{
+			"total":            "2",
+			"completed_part":   completedPart,
+			"in_progress_part": "",
+			"failed_part":      "",
+			"timed_out_part":   "",
+		}, "Rollouts (2) · ✅ 4\n")
+		assertRender(t, overridden, "watch.summary.completed", map[string]string{
+			"target":        "apps/dozzle",
+			"changes_part":  "  v11.5.0 → v11.6.0",
+			"duration_part": " · 3s",
+		}, "OK apps/dozzle  v11.5.0 → v11.6.0 · 3s")
+	})
+}
+
+func mustRender(t *testing.T, cat *Catalog, key string, vars map[string]string) string {
+	t.Helper()
+	got, err := cat.Render(key, vars)
+	if err != nil {
+		t.Fatalf("Render(%s) error = %v", key, err)
+	}
+	return got
 }

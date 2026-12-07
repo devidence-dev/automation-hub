@@ -112,6 +112,7 @@ deployment_watch:
   # debounce: "10s"          # started waits this long; a rollout that completes sooner posts only completed
   # rollout_timeout: "10m"   # timed out is posted after this long
   # poll_interval: "15s"     # how often the rollout timers are checked
+  # group_window: "5m"       # rollouts within this window share one summary message edited in place; "0s" disables grouping
   # reconnect_backoff:
   #   min: "1s"
   #   max: "1m"              # longest delay between watch reconnects

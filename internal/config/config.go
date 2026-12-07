@@ -37,6 +37,7 @@ const (
 	keyDeploymentWatchPollInterval       = "deployment_watch.poll_interval"
 	keyDeploymentWatchBackoffMin         = "deployment_watch.reconnect_backoff.min"
 	keyDeploymentWatchBackoffMax         = "deployment_watch.reconnect_backoff.max"
+	keyDeploymentWatchGroupWindow        = "deployment_watch.group_window"
 	keyDeploymentMenuConfirmTimeout      = "deployment_menu.confirm_timeout"
 	keyApplicationWatchNamespace         = "application_watch.namespace"
 	keyApplicationWatchTelegramChatID    = "application_watch.telegram_chat_id"
@@ -100,6 +101,7 @@ const (
 	defaultDeploymentWatchPollInterval   = 15 * time.Second
 	defaultDeploymentWatchBackoffMin     = DefaultWatchBackoffMin
 	defaultDeploymentWatchBackoffMax     = DefaultWatchBackoffMax
+	defaultDeploymentWatchGroupWindow    = 5 * time.Minute
 	defaultDeploymentMenuCommand         = "restart"
 	defaultDeploymentMenuColumns         = DefaultDeploymentMenuColumns
 	minDeploymentMenuColumns             = 1
@@ -309,6 +311,7 @@ type DeploymentWatchConfig struct {
 	RolloutTimeout   time.Duration          `mapstructure:"rollout_timeout"`
 	PollInterval     time.Duration          `mapstructure:"poll_interval"`
 	ReconnectBackoff ReconnectBackoffConfig `mapstructure:"reconnect_backoff"`
+	GroupWindow      time.Duration          `mapstructure:"group_window"`
 }
 
 // DeploymentMenuConfig configures the interactive Telegram Deployment restart menu.
@@ -696,7 +699,7 @@ var durationKeys = []string{
 	"email_routing_sync.cloudflare.http.idle_conn_timeout",
 	"restart_ready.timeout", "restart_ready.poll_interval",
 	keyDeploymentWatchDebounce, keyDeploymentWatchRolloutTimeout, keyDeploymentWatchPollInterval,
-	keyDeploymentWatchBackoffMin, keyDeploymentWatchBackoffMax,
+	keyDeploymentWatchBackoffMin, keyDeploymentWatchBackoffMax, keyDeploymentWatchGroupWindow,
 	keyDeploymentMenuConfirmTimeout,
 }
 
@@ -1011,6 +1014,9 @@ func applyDeploymentWatchDefaults(w *DeploymentWatchConfig) {
 	if !viper.IsSet(keyDeploymentWatchBackoffMax) {
 		w.ReconnectBackoff.Max = defaultDeploymentWatchBackoffMax
 	}
+	if !viper.IsSet(keyDeploymentWatchGroupWindow) {
+		w.GroupWindow = defaultDeploymentWatchGroupWindow
+	}
 }
 
 // applyDeploymentMenuDefaults fills unset deployment_menu settings using viper.IsSet so
@@ -1079,6 +1085,9 @@ func validateDeploymentWatch(w *DeploymentWatchConfig) error {
 		return fmt.Errorf("%s (%s) must not exceed %s (%s)",
 			keyDeploymentWatchBackoffMin, w.ReconnectBackoff.Min,
 			keyDeploymentWatchBackoffMax, w.ReconnectBackoff.Max)
+	}
+	if w.GroupWindow < 0 {
+		return fmt.Errorf("%s must not be negative, got %s", keyDeploymentWatchGroupWindow, w.GroupWindow)
 	}
 	return nil
 }

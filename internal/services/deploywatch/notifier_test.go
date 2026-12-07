@@ -17,12 +17,21 @@ type sentMessage struct {
 }
 
 type fakeHTMLMessenger struct {
-	sent []sentMessage
-	err  error
+	sent   []sentMessage
+	nextID int
+	err    error
 }
 
-func (f *fakeHTMLMessenger) SendHTML(chatID, message string) error {
+func (f *fakeHTMLMessenger) SendHTMLMessage(chatID, message string) (int, error) {
 	f.sent = append(f.sent, sentMessage{chatID: chatID, text: message})
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.nextID++
+	return f.nextID, nil
+}
+
+func (f *fakeHTMLMessenger) EditHTML(string, int, string) error {
 	return f.err
 }
 
@@ -497,5 +506,218 @@ func TestCatalogNotifierItems(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			runNotifierCase(t, tt)
 		})
+	}
+}
+
+func TestNotifySendsRenderedText(t *testing.T) {
+	cat := mustCatalog(t, nil)
+	pub := &fakeHTMLMessenger{}
+	notifier := NewCatalogNotifier(cat, pub, "chat-42", zap.NewNop())
+
+	msg := Message{
+		Key: KeyWatchStarted,
+		Vars: map[string]string{
+			"namespace":  "internal-apps",
+			"deployment": "automation-hub",
+			"revision":   "8",
+		},
+		Images: []Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "v1.2.3"}}},
+		Lines:  []OptionalLine{{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"}},
+	}
+
+	if err := notifier.Notify(msg); err != nil {
+		t.Fatalf("Notify() error = %v", err)
+	}
+	want := "🔄 <b>Rollout started</b> · <code>internal-apps/automation-hub</code> (rev 8)\n🏷️ v1.2.3"
+	if len(pub.sent) != 1 || pub.sent[0].chatID != "chat-42" || pub.sent[0].text != want {
+		t.Errorf("sent = %+v, want chat-42 with %q", pub.sent, want)
+	}
+}
+
+func TestRenderMatchesPublishedText(t *testing.T) {
+	cat := mustCatalog(t, nil)
+	baseImages := []Item{{Key: KeyWatchImageChange, Vars: map[string]string{"old": "v1.0.0", "new": "v1.0.1"}}}
+	baseCauses := []Item{{Key: KeyWatchCauseRestart}}
+
+	tests := []struct {
+		name string
+		msg  Message
+	}{
+		{
+			name: "watch.started",
+			msg: Message{
+				Key: KeyWatchStarted,
+				Vars: map[string]string{
+					"namespace":  "internal-apps",
+					"deployment": "automation-hub",
+					"revision":   "8",
+					"origin":     "Telegram /restart by @px1",
+				},
+				Images: baseImages,
+				Causes: baseCauses,
+				Lines:  []OptionalLine{{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"}},
+			},
+		},
+		{
+			name: "watch.completed",
+			msg: Message{
+				Key: KeyWatchCompleted,
+				Vars: map[string]string{
+					"namespace":  "internal-apps",
+					"deployment": "automation-hub",
+					"revision":   "8",
+					"origin":     "Telegram /restart by @px1",
+					"duration":   "12s",
+				},
+				Images: baseImages,
+				Causes: baseCauses,
+				Lines: []OptionalLine{
+					{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"},
+					{Placeholder: "duration_line", Key: KeyWatchDurationReadyLine, Var: "duration"},
+				},
+			},
+		},
+		{
+			name: "watch.failed",
+			msg: Message{
+				Key: KeyWatchFailed,
+				Vars: map[string]string{
+					"namespace":  "infrastructure",
+					"deployment": "github-runner",
+					"revision":   "5",
+					"origin":     "Telegram /restart by @px1",
+					"duration":   "3m0s",
+				},
+				Images: baseImages,
+				Causes: baseCauses,
+				Lines: []OptionalLine{
+					{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"},
+					{Placeholder: "duration_line", Key: KeyWatchDurationFailedLine, Var: "duration"},
+				},
+			},
+		},
+		{
+			name: "watch.timed_out",
+			msg: Message{
+				Key: KeyWatchTimedOut,
+				Vars: map[string]string{
+					"namespace":  "infrastructure",
+					"deployment": "github-runner",
+					"revision":   "5",
+					"timeout":    "10m0s",
+					"origin":     "Telegram /restart by @px1",
+				},
+				Images: baseImages,
+				Causes: baseCauses,
+				Lines:  []OptionalLine{{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRenderMatchesPublish(t, cat, tt.msg)
+		})
+	}
+}
+
+func assertRenderMatchesPublish(t *testing.T, cat CatalogRenderer, msg Message) {
+	t.Helper()
+	pub := &fakeHTMLMessenger{}
+	notifier := NewCatalogNotifier(cat, pub, "chat-1", zap.NewNop())
+
+	rendered, err := notifier.Render(msg)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if len(pub.sent) != 0 {
+		t.Fatalf("Render() performed I/O: sent %d message(s)", len(pub.sent))
+	}
+	if _, err := notifier.Publish(msg); err != nil {
+		t.Fatalf("Publish() error = %v", err)
+	}
+	if len(pub.sent) != 1 || pub.sent[0].text != rendered {
+		t.Errorf("Publish() sent %+v, want single text %q", pub.sent, rendered)
+	}
+}
+
+func TestPublishReturnsMessageID(t *testing.T) {
+	cat := mustCatalog(t, nil)
+	validMsg := Message{
+		Key:    KeyWatchStarted,
+		Vars:   map[string]string{"namespace": "apps", "deployment": "dozzle", "revision": "2"},
+		Images: []Item{{Key: KeyWatchImageTag, Vars: map[string]string{"tag": "v1.0.0"}}},
+		Lines:  []OptionalLine{{Placeholder: "origin_line", Key: KeyWatchOriginLine, Var: "origin"}},
+	}
+
+	tests := []struct {
+		name     string
+		pub      *fakeHTMLMessenger
+		nilPub   bool
+		msg      Message
+		wantID   int
+		wantSent int
+		wantErr  bool
+	}{
+		{
+			name:     "success returns publisher message ID",
+			pub:      &fakeHTMLMessenger{nextID: 41},
+			msg:      validMsg,
+			wantID:   42,
+			wantSent: 1,
+		},
+		{
+			name:     "render error sends nothing",
+			pub:      &fakeHTMLMessenger{},
+			msg:      Message{Key: KeyWatchStarted, Vars: map[string]string{"namespace": "apps"}},
+			wantID:   0,
+			wantSent: 0,
+			wantErr:  true,
+		},
+		{
+			name:    "nil publisher returns error",
+			nilPub:  true,
+			msg:     validMsg,
+			wantID:  0,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var publisher HTMLPublisher
+			if !tt.nilPub {
+				publisher = tt.pub
+			}
+			notifier := NewCatalogNotifier(cat, publisher, "chat-1", zap.NewNop())
+			gotID, err := notifier.Publish(tt.msg)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Publish() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if gotID != tt.wantID {
+				t.Errorf("Publish() id = %d, want %d", gotID, tt.wantID)
+			}
+			if tt.pub != nil && len(tt.pub.sent) != tt.wantSent {
+				t.Errorf("sent count = %d, want %d", len(tt.pub.sent), tt.wantSent)
+			}
+		})
+	}
+}
+
+func TestFragmentIsUnescaped(t *testing.T) {
+	cat := mustCatalog(t, nil)
+	notifier := NewCatalogNotifier(cat, &fakeHTMLMessenger{}, "chat-1", zap.NewNop())
+
+	got, err := notifier.Fragment(KeyWatchImageTag, map[string]string{"tag": "<b>v1</b>"})
+	if err != nil {
+		t.Fatalf("Fragment() error = %v", err)
+	}
+	if want := "<b>v1</b>"; got != want {
+		t.Errorf("Fragment() = %q, want %q", got, want)
+	}
+
+	nilNotifier := NewCatalogNotifier(nil, &fakeHTMLMessenger{}, "chat-1", zap.NewNop())
+	if _, err := nilNotifier.Fragment(KeyWatchImageTag, map[string]string{"tag": "v1"}); err == nil {
+		t.Error("Fragment() with nil catalog = nil, want error")
 	}
 }
