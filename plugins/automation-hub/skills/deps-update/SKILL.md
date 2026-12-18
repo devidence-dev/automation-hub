@@ -112,7 +112,8 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv \
 
 Entries of the `infra:` section are versions pinned by hand. The majors rule applies.
 
-- **Ansible variables** (`k3s_version`, `argocd_cli_version`): edit only the value in the file at `path`, keeping the `v` prefix and the `+k3sN` suffix. Do not run a playbook.
+- **Ansible variables** (`k3s_version`, `argocd_cli_version`, `kubectl_version`, `helm_version`): edit only the value in the file at `path`, keeping the `v` prefix and the `+k3sN` suffix. Do not run a playbook.
+- **`openwrt_version`, `haos_version`**: edit the value and keep the quotes. It only affects a new VM; in the note, say that the running VM is upgraded separately.
 - **`actions/runner`**: do not edit the `values.yaml` tag, the image for it does not exist yet. Record it as skipped with the note "run the github-runner build-and-deploy workflow with `runner_version=<new>`".
 
 ## Wrap-up
