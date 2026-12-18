@@ -52,7 +52,7 @@
 	--btn-bg: rgba(255, 255, 255, 0.7);
 	--btn-edge: rgba(255, 255, 255, 0.9);
 	--btn-hover: #fff;
-	--dot-ring: 0 0 0 4px rgba(255, 255, 255, 0.8);
+	--dot-ring: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
 	--patch-glow: 0 0 8px var(--patch);
 	--major: #ff6b57;
 	--major-fg: #b93a24;
@@ -116,7 +116,6 @@
 		--btn-bg: rgba(255, 255, 255, 0.06);
 		--btn-edge: rgba(255, 255, 255, 0.1);
 		--btn-hover: rgba(255, 255, 255, 0.12);
-		--dot-ring: 0 0 12px currentColor;
 		--major-fg: #ffa391;
 		--major-bg: rgba(255, 110, 90, 0.18);
 		--minor-fg: #8cc8ff;
@@ -177,7 +176,6 @@
 	--btn-bg: rgba(255, 255, 255, 0.06);
 	--btn-edge: rgba(255, 255, 255, 0.1);
 	--btn-hover: rgba(255, 255, 255, 0.12);
-	--dot-ring: 0 0 12px currentColor;
 	--major-fg: #ffa391;
 	--major-bg: rgba(255, 110, 90, 0.18);
 	--minor-fg: #8cc8ff;

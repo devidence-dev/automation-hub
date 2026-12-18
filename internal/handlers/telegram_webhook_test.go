@@ -210,10 +210,11 @@ func TestBotHandlerHandleRestart(t *testing.T) {
 		restartErr  error
 		wantCalls   int
 		wantMessage string
+		wantCount   int // a successful restart also sends the rollout confirmation, from a goroutine
 	}{
-		{name: "authorized command triggers restart", update: commandUpdate("/restart_runner", 123), wantCalls: 1, wantMessage: "restart triggered"},
-		{name: "unauthorized chat is rejected", update: commandUpdate("/restart_runner", 999), wantMessage: "not authorized"},
-		{name: "restart failure is reported", update: commandUpdate("/restart_runner", 123), restartErr: context.DeadlineExceeded, wantCalls: 1, wantMessage: "Failed to restart"},
+		{name: "authorized command triggers restart", update: commandUpdate("/restart_runner", 123), wantCalls: 1, wantMessage: "restart triggered", wantCount: 2},
+		{name: "unauthorized chat is rejected", update: commandUpdate("/restart_runner", 999), wantMessage: "not authorized", wantCount: 1},
+		{name: "restart failure is reported", update: commandUpdate("/restart_runner", 123), restartErr: context.DeadlineExceeded, wantCalls: 1, wantMessage: "Failed to restart", wantCount: 1},
 	}
 
 	for _, tt := range tests {
@@ -225,11 +226,9 @@ func TestBotHandlerHandleRestart(t *testing.T) {
 			if restarter.calls != tt.wantCalls {
 				t.Errorf("restart calls = %d, want %d", restarter.calls, tt.wantCalls)
 			}
-			if tt.wantMessage != "" {
-				messages := messenger.snapshot()
-				if len(messages) != 1 || !strings.Contains(messages[0], tt.wantMessage) {
-					t.Errorf("messages = %#v, want one containing %q", messages, tt.wantMessage)
-				}
+			messages := waitForMessageCount(t, messenger, tt.wantCount, time.Second)
+			if len(messages) != tt.wantCount || !strings.Contains(messages[0], tt.wantMessage) {
+				t.Errorf("messages = %#v, want %d with the first containing %q", messages, tt.wantCount, tt.wantMessage)
 			}
 		})
 	}
