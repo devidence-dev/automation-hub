@@ -1,6 +1,6 @@
 # Build stage
 ARG GO_VERSION
-FROM golang:${GO_VERSION}-alpine3.24 AS builder
+FROM golang:${GO_VERSION}-alpine3.25 AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o automation-hub cmd/automation-hub/main.go
 
 # Final stage
-FROM alpine:3.24.4
+FROM alpine:3.25.1
 
 RUN apk --no-cache add ca-certificates && \
     adduser -D -u 1000 appuser

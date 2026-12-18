@@ -1,6 +1,6 @@
 # 🤖 Automation Hub
 
-![Go Version](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go)
+![Go Version](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go)
 ![Docker](https://img.shields.io/badge/Docker-Required-2496ED?logo=docker&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-ARM64%20%7C%20AMD64-green)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=devidence-dev_automation-hub&metric=alert_status&token=<SONARCLOUD_BADGE_TOKEN>)](https://sonarcloud.io/summary/new_code?id=devidence-dev_automation-hub)
@@ -38,7 +38,7 @@ This project implements comprehensive **security and code quality** measures:
 
 | Component | Version | Notes |
 |-----------|---------|--------|
-| **Go** | 1.27.4 (`.go-version`) | For local development and tests |
+| **Go** | 1.27.5 (`.go-version`) | For local development and tests |
 | **Docker** | Current release | Runs the local gate and the asset generator, and builds the image |
 
 **Build targets:** ARM64 (CI builds the `arm64` binary) and AMD64 (the Dockerfile follows `TARGETARCH`)

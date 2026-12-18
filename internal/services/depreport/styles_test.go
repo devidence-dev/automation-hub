@@ -12,7 +12,7 @@ import (
 // The tokens of the liquid glass design (liquid-glass-report, openspec design D8), as the three blocks of
 // assets/input.css declare them: light on :root, dark for the system choice and for a stored dark choice.
 var lightTokens = map[string]string{
-	"bg": "#EDF3F8", "ink": "#0B1B25", "ink-2": "#33475A", "muted": "#56697A", "muted-2": "#5F6F7C", "count-on-bg": "#0A63C2", "count-on-fg": "#FFFFFF", "accent": "#0A63C2",
+	"bg": "#EDF3F8", "ink": "#0B1B25", "ink-2": "#33475A", "muted": "#56697A", "muted-2": "#5F6F7C", "count-on-fg": "#0A63C2", "accent": "#0A63C2",
 	"major-fg": "#B93A24", "minor-fg": "#0A63C2", "patch-fg": "#07707F", "err-fg": "#C4141F", "ok": "#07707F",
 	"logo-main": "#0B1B25", "logo-sub": "#334C5A", "minor": "#0A84FF", "major": "#FF6B57", "patch": "#16CBE7",
 }
@@ -307,9 +307,9 @@ func additionalContrastPairs(t *testing.T) []contrastPair {
 		for _, tone := range []string{"major", "minor", "patch", "err"} {
 			pairs = append(pairs, contrastPair{scheme + " " + tone + " chip", canonHex(token(tone + "-fg")), blendHex(token(tone+"-bg"), card)})
 		}
+		pill := blendHex(token("tab-on-bg"), card)
+		pairs = append(pairs, contrastPair{scheme + " selected tab count", canonHex(token("count-on-fg")), blendHex(token("count-on-bg"), pill)})
 	}
-	lt := cssTokens(light)
-	pairs = append(pairs, contrastPair{"selected tab count", lt["count-on-fg"], lt["count-on-bg"]})
 	return pairs
 }
 

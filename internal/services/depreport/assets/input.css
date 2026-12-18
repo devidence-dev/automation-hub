@@ -47,8 +47,8 @@
 	--tab-on-fg: #0b1b25;
 	--tab-on-shadow: inset 0 1px 0 #fff, 0 4px 14px -4px rgba(0, 70, 130, 0.25);
 	--count-bg: rgba(11, 27, 37, 0.07);
-	--count-on-fg: #ffffff;
-	--count-on-bg: #0a63c2;
+	--count-on-fg: #0a63c2;
+	--count-on-bg: #0a84ff1f;
 	--btn-bg: rgba(255, 255, 255, 0.7);
 	--btn-edge: rgba(255, 255, 255, 0.9);
 	--btn-hover: #fff;
@@ -111,6 +111,8 @@
 			inset 0 1px 0 rgba(255, 255, 255, 0.22),
 			0 6px 18px -6px rgba(0, 0, 0, 0.6);
 		--count-bg: rgba(255, 255, 255, 0.08);
+		--count-on-fg: #ffffff;
+		--count-on-bg: rgba(255, 255, 255, 0.08);
 		--btn-bg: rgba(255, 255, 255, 0.06);
 		--btn-edge: rgba(255, 255, 255, 0.1);
 		--btn-hover: rgba(255, 255, 255, 0.12);
@@ -170,6 +172,8 @@
 	--tab-on-shadow:
 		inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 6px 18px -6px rgba(0, 0, 0, 0.6);
 	--count-bg: rgba(255, 255, 255, 0.08);
+	--count-on-fg: #ffffff;
+	--count-on-bg: rgba(255, 255, 255, 0.08);
 	--btn-bg: rgba(255, 255, 255, 0.06);
 	--btn-edge: rgba(255, 255, 255, 0.1);
 	--btn-hover: rgba(255, 255, 255, 0.12);
@@ -385,12 +389,6 @@
 		min-width: 6px;
 	}
 
-	/* The selected tab: its count uses the contrast tokens, and the tab itself the bold weight. */
-	.tab[aria-selected="true"] .tab-count {
-		background: var(--count-on-bg);
-		color: var(--count-on-fg);
-	}
-
 	/* The chevron of an open card turns; the card needs no script for it. */
 	.chev {
 		transition: transform 0.2s;
@@ -423,6 +421,12 @@
 		overflow: hidden;
 		scrollbar-gutter: stable;
 	}
+}
+
+/* The selected tab: its count uses the contrast tokens. Unlayered, so it beats the bg-count utility. */
+.tab[aria-selected="true"] .tab-count {
+	background: var(--count-on-bg);
+	color: var(--count-on-fg);
 }
 
 /* Unlayered rules beat the utility layer, so the motion switches below need no !important. The pills and
