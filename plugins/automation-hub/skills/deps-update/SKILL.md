@@ -113,6 +113,7 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv \
 Entries of the `infra:` section are versions pinned by hand. The majors rule applies.
 
 - **Ansible variables** (`k3s_version`, `argocd_cli_version`, `kubectl_version`, `helm_version`): edit only the value in the file at `path`, keeping the `v` prefix and the `+k3sN` suffix. Do not run a playbook.
+- **Argo CD** (`homelab`): the CLI (`argocd_cli_version`) and the server (the `install.yaml` URL in `kubernetes/bootstrap/argocd/kustomization.yaml`) must end at the same version, even if the report lists only one.
 - **`openwrt_version`, `haos_version`**: edit the value and keep the quotes. It only affects a new VM; in the note, say that the running VM is upgraded separately.
 - **`actions/runner`**: do not edit the `values.yaml` tag, the image for it does not exist yet. Record it as skipped with the note "run the github-runner build-and-deploy workflow with `runner_version=<new>`".
 
@@ -128,3 +129,11 @@ Entries of the `infra:` section are versions pinned by hand. The majors rule app
    - `Note` is empty for `Applied`. Otherwise it holds the reason: major with its one-line risk, breaking change, fork, missing repo, uncommitted changes, or the decisive error line.
    - Below the table, give the count per status.
 3. Remind the user that commit/push is theirs to do.
+4. For each repo with applied updates, read its `Makefile` (and README) for the targets that apply what changed, and list the exact commands for the user to run after commit and push. Never run them. If a change has no target, say so; do not invent one. Known cases in `homelab`:
+
+   | Changed | Commands |
+   |---|---|
+   | `k3s_version` | `make backup-data NODE=geekom`, then `make upgrade-k3s NODE=geekom` |
+   | `helm_version` | `make upgrade-helm NODE=geekom` |
+   | `argocd_cli_version` | `make upgrade-argo-cli NODE=geekom` |
+   | Argo CD server manifest | `KUBECONFIG=kubeconfig kubectl apply --server-side --force-conflicts -k kubernetes/bootstrap/argocd/` |
