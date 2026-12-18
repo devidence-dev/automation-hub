@@ -15,6 +15,7 @@ caption:
   stats: "📊 {updated} outdated · {current} up to date"
   tabs: "🐳 Images: {images} · 📚 Packages: {packages}"
   charts: " · ⛵ Charts: {charts}"
+  infra: " · 🛠 Infra: {infra}"
   errors: "⚠️ {count} scan errors"
   emoji:
     major: "🔴"
@@ -32,12 +33,14 @@ document:
     deps: "Dependency report"
     images: "Image report"
     charts: "Chart report"
+    infra: "Infra report"
   tabs:
     label: "Report sections"
   tab:
     images: "Images"
     deps: "Dependencies"
     charts: "Charts"
+    infra: "Infra"
   # Unused since batch 3: the panel shows the sub line instead. Kept so that an existing override still validates.
   total: "Total"
   pending: "Pending updates"
@@ -54,9 +57,12 @@ document:
     images_rest_one: "across {deps} image"
     charts_rest: "across {deps} charts"
     charts_rest_one: "across {deps} chart"
+    infra_rest: "across {deps} tools"
+    infra_rest_one: "across {deps} tool"
     up_to_date: "All dependencies are up to date"
     images_up_to_date: "All images are up to date"
     charts_up_to_date: "All charts are up to date"
+    infra_up_to_date: "All infra tools are up to date"
   # The update type names of the legend and of the row chips.
   type:
     patch: "patch"

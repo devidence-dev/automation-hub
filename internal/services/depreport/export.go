@@ -12,6 +12,7 @@ const (
 	yamlImages       = "images"
 	yamlDependencies = "dependencies"
 	yamlCharts       = "charts"
+	yamlInfra        = "infra"
 	yamlRepo         = "repo"
 	yamlFork         = "fork"
 	yamlFiles        = "files"
@@ -32,7 +33,7 @@ type ExportView struct {
 	Sections []ExportSection
 }
 
-// ExportSection is one section of the dialog: images, dependencies or charts, in card order.
+// ExportSection is one section of the dialog: images, dependencies, charts or infra, in card order.
 type ExportSection struct {
 	Key   string // YAML key of the section
 	Label string // the catalog name of the tab
@@ -48,12 +49,12 @@ type ExportRepo struct {
 }
 
 // buildExport builds sections in export order, omitting empty tabs and preserving card order.
-func buildExport(scanTimestamp, fileName string, images, deps, charts TabView) ExportView {
+func buildExport(scanTimestamp, fileName string, images, deps, charts, infra TabView) ExportView {
 	view := ExportView{Header: exportHeader(scanTimestamp), FileName: fileName}
 	for _, s := range []struct {
 		key string
 		tab TabView
-	}{{yamlImages, images}, {yamlDependencies, deps}, {yamlCharts, charts}} {
+	}{{yamlImages, images}, {yamlDependencies, deps}, {yamlCharts, charts}, {yamlInfra, infra}} {
 		if len(s.tab.Groups) == 0 {
 			continue
 		}

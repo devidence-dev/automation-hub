@@ -1,6 +1,6 @@
 ---
 name: deps-update
-description: "Apply a YAML update report (sections `images`, `dependencies` and `charts`, the automation-hub/Renovate dependency-report format) to the local devidence-dev repos in one pass: Docker images, dependencies (Go via go get, Python via uv, npm/bun, workflows) and charts, using docker run. It applies every safe update, leaves majors and breaking changes untouched, and ends with a summary table. Use when the user pastes a YAML with `scanned_at` and any of `images:`, `dependencies:` or `charts:`, or asks to update dependencies/images from the report."
+description: "Apply a YAML update report (sections `images`, `dependencies`, `charts` and `infra`, the automation-hub/Renovate dependency-report format) to the local devidence-dev repos in one pass: Docker images, dependencies (Go via go get, Python via uv, npm/bun, workflows) charts and infra tool versions, using docker run. It applies every safe update, leaves majors and breaking changes untouched, and ends with a summary table. Use when the user pastes a YAML with `scanned_at` and any of `images:`, `dependencies:`, `charts:` or `infra:`, or asks to update dependencies/images from the report."
 ---
 
 # deps-update
@@ -22,6 +22,7 @@ images:
           - { name, current, new, type: major|minor|patch }
 dependencies:  # same shape
 charts:        # same shape
+infra:         # same shape
 ```
 
 Any section may be missing. Process them in this order, in one pass and without stopping: images first, because the dependency containers use the versions they leave in the repo.
@@ -106,6 +107,13 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv \
 
 - **Reusable workflows / actions** (`uses: owner/repo/...@<ref>`): respect the ref style. If it is floating (`@v1`) and the update is a minor/patch of the same major, nothing changes: record it as "already covered". If it is a major, the majors rule applies and the ref stays as it is.
 - **ArgoCD/Helm** (`targetRevision`, chart `version`): change the value keeping the quotes. Entries of the `charts:` section use this rule: in the file at `path`, change `targetRevision` only in the source block whose `chart:` equals `name`, because one file can hold several sources, keeping the quotes; the majors rule applies.
+
+## Infra
+
+Entries of the `infra:` section are versions pinned by hand. The majors rule applies.
+
+- **Ansible variables** (`k3s_version`, `argocd_cli_version`): edit only the value in the file at `path`, keeping the `v` prefix and the `+k3sN` suffix. Do not run a playbook.
+- **`actions/runner`**: do not edit the `values.yaml` tag, the image for it does not exist yet. Record it as skipped with the note "run the github-runner build-and-deploy workflow with `runner_version=<new>`".
 
 ## Wrap-up
 

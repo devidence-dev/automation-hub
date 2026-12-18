@@ -97,7 +97,7 @@ func checkLandmarks(t *testing.T, markup string, fixture bool) {
 		t.Fatal("want one main landmark")
 	}
 	main := markup[strings.Index(markup, "<main>"):strings.Index(markup, "</main>")]
-	if strings.Contains(main, "<header") || !strings.Contains(main, `role="tablist"`) || strings.Count(main, `role="tabpanel"`) != 3 {
+	if strings.Contains(main, "<header") || !strings.Contains(main, `role="tablist"`) || strings.Count(main, `role="tabpanel"`) != 4 {
 		t.Error("header or tab landmarks are misplaced")
 	}
 	statuses := 1

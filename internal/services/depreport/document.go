@@ -149,7 +149,7 @@ type docBuilder struct {
 }
 
 // buildDocumentView builds the view. The dependencies tab comes first and is selected; the images
-// tab is second and charts third. fileName is the download name of the export.
+// tab is second, charts third and infra fourth. fileName is the download name of the export.
 func buildDocumentView(r *renderer, loc *time.Location, s Summary, fileName string) documentView {
 	b := &docBuilder{r: r, labels: newLabels(r)}
 	scanAt := s.ReceivedAt.In(loc)
@@ -157,14 +157,15 @@ func buildDocumentView(r *renderer, loc *time.Location, s Summary, fileName stri
 	deps := b.tab(tabSpec{ID: "deps", LabelKey: KeyDocTabDeps, EyebrowKey: KeyDocEyebrowDeps, RestKey: KeyDocStatusUpdatesRest, RestOneKey: KeyDocStatusUpdatesRest1, UpToDateKey: KeyDocStatusUpToDate, Selected: true}, s.Deps)
 	images := b.tab(tabSpec{ID: "images", LabelKey: KeyDocTabImages, EyebrowKey: KeyDocEyebrowImages, RestKey: KeyDocStatusImagesRest, RestOneKey: KeyDocStatusImagesRest1, UpToDateKey: KeyDocStatusImagesUpTo, Images: true}, s.Images)
 	charts := b.tab(tabSpec{ID: "charts", LabelKey: KeyDocTabCharts, EyebrowKey: KeyDocEyebrowCharts, RestKey: KeyDocStatusChartsRest, RestOneKey: KeyDocStatusChartsRest1, UpToDateKey: KeyDocStatusChartsUpTo}, s.Charts)
-	export := buildExport(scanTimestamp, fileName, images, deps, charts)
+	infra := b.tab(tabSpec{ID: "infra", LabelKey: KeyDocTabInfra, EyebrowKey: KeyDocEyebrowInfra, RestKey: KeyDocStatusInfraRest, RestOneKey: KeyDocStatusInfraRest1, UpToDateKey: KeyDocStatusInfraUpTo}, s.Infra)
+	export := buildExport(scanTimestamp, fileName, images, deps, charts, infra)
 	return documentView{
 		Lang:      r.text(KeyLang, nil),
 		Title:     r.text(KeyDocTitle, nil),
 		Header:    HeaderView{ScanTimestamp: scanTimestamp, ScanDateTime: scanAt.Format(time.RFC3339), HasExport: len(export.Sections) > 0, Labels: b.labels.chromeLabels},
 		Labels:    b.labels.chromeLabels,
 		RowLabels: rowLabels{Current: b.labels.Current, New: b.labels.New},
-		Tabs:      []TabView{deps, images, charts},
+		Tabs:      []TabView{deps, images, charts, infra},
 		Errors:    ErrorsView{Heading: b.labels.ErrorsHeading, Chip: b.errorsChip(len(s.Errors)), Rows: b.errorRows(s.Errors)},
 		Export:    export,
 	}

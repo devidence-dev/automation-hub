@@ -165,3 +165,13 @@ func TestAggregateChartsTab(t *testing.T) {
 		t.Errorf("errors = %+v", sum.Errors)
 	}
 }
+
+func TestAggregateRegexManagerGoesToInfra(t *testing.T) {
+	ds, name := "github-releases", "k3s-io/k3s"
+	deps := []PackageFile{{PackageFile: "all.yml", Deps: []Dep{{DepName: &name, Datasource: &ds, Updates: []Update{{UpdateType: "patch"}}}}}}
+	rep := Report{Repositories: map[string]RepoReport{"a/b": {PackageFiles: map[string][]PackageFile{"regex": deps}}}}
+	s := Aggregate(rep, nil, fixedAt)
+	if s.Infra.Updates != 1 || s.Deps.Updates != 0 {
+		t.Errorf("infra = %d, deps = %d, want 1 and 0", s.Infra.Updates, s.Deps.Updates)
+	}
+}

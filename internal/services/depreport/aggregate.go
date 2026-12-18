@@ -19,6 +19,10 @@ const (
 	helmDatasource   = "helm"
 )
 
+// regexManager is Renovate's key for custom regex managers. Only the dependency report Job declares
+// them, for infrastructure versions such as k3s.
+const regexManager = "regex"
+
 // errorLevel is the Renovate log level from which a problem is listed as a scan error.
 const errorLevel = 50
 
@@ -68,6 +72,7 @@ type Summary struct {
 	Images     Tab
 	Deps       Tab
 	Charts     Tab
+	Infra      Tab
 	Repos      int           // repos in the report, with or without pending updates
 	Pending    []RepoPending // repos with a listed update, in caption order
 	Errors     []ScanError
@@ -79,9 +84,9 @@ func Aggregate(rep Report, forks []string, receivedAt time.Time) Summary {
 	tabs := newTabBuilders()
 	for _, name := range sortedRepoNames(rep) {
 		fork := slices.Contains(forks, name)
-		for _, files := range rep.Repositories[name].PackageFiles {
+		for manager, files := range rep.Repositories[name].PackageFiles {
 			for _, file := range files {
-				addFileDeps(tabs, name, fork, file)
+				addFileDeps(tabs, manager, name, fork, file)
 			}
 		}
 	}
@@ -90,8 +95,9 @@ func Aggregate(rep Report, forks []string, receivedAt time.Time) Summary {
 		Images:     tabs.images.finish(),
 		Deps:       tabs.deps.finish(),
 		Charts:     tabs.charts.finish(),
+		Infra:      tabs.infra.finish(),
 		Repos:      len(rep.Repositories),
-		Pending:    pendingByRepo(forks, tabs.images, tabs.deps, tabs.charts),
+		Pending:    pendingByRepo(forks, tabs.images, tabs.deps, tabs.charts, tabs.infra),
 		Errors:     scanErrors(rep),
 	}
 }
@@ -122,15 +128,18 @@ func newTabBuilder() *tabBuilder {
 	}
 }
 
-// tabBuilders are the three tab builders of a summary: images, dependencies and charts.
-type tabBuilders struct{ images, deps, charts *tabBuilder }
+// tabBuilders are the four tab builders of a summary: images, dependencies, charts and infra.
+type tabBuilders struct{ images, deps, charts, infra *tabBuilder }
 
 func newTabBuilders() *tabBuilders {
-	return &tabBuilders{images: newTabBuilder(), deps: newTabBuilder(), charts: newTabBuilder()}
+	return &tabBuilders{images: newTabBuilder(), deps: newTabBuilder(), charts: newTabBuilder(), infra: newTabBuilder()}
 }
 
-// forDatasource selects a tab using Renovate's datasource ID.
-func (t *tabBuilders) forDatasource(datasource *string) *tabBuilder {
+// forDep selects a tab using Renovate's manager key and datasource ID.
+func (t *tabBuilders) forDep(manager string, datasource *string) *tabBuilder {
+	if manager == regexManager {
+		return t.infra
+	}
 	if datasource != nil {
 		switch *datasource {
 		case dockerDatasource:
@@ -188,9 +197,9 @@ func compareRows(a, b Row) int {
 }
 
 // addFileDeps adds the deps of one package file to their tabs.
-func addFileDeps(tabs *tabBuilders, repo string, fork bool, file PackageFile) {
+func addFileDeps(tabs *tabBuilders, manager, repo string, fork bool, file PackageFile) {
 	for i, dep := range file.Deps {
-		tab := tabs.forDatasource(dep.Datasource)
+		tab := tabs.forDep(manager, dep.Datasource)
 		name := firstNonNil(unknownValue, dep.DepName)
 		// Unnamed deps (for example Dockerfile stage refs) are counted one by one.
 		keyName := name

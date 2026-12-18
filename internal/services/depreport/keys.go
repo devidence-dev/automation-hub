@@ -17,6 +17,7 @@ const (
 	KeyCaptionStats          = "caption.stats"
 	KeyCaptionTabs           = "caption.tabs"
 	KeyCaptionCharts         = "caption.charts"
+	KeyCaptionInfra          = "caption.infra"
 	KeyCaptionErrors         = "caption.errors"
 	KeyCaptionEmojiMajor     = "caption.emoji.major"
 	KeyCaptionEmojiOther     = "caption.emoji.other"
@@ -30,6 +31,7 @@ const (
 	KeyDocTabImages          = "document.tab.images"
 	KeyDocTabDeps            = "document.tab.deps"
 	KeyDocTabCharts          = "document.tab.charts"
+	KeyDocTabInfra           = "document.tab.infra"
 	KeyDocTotal              = "document.total"
 	KeyDocPending            = "document.pending"
 	KeyDocUpToDate           = "document.up_to_date"
@@ -45,6 +47,7 @@ const (
 	KeyDocEyebrowDeps        = "document.eyebrow.deps"
 	KeyDocEyebrowImages      = "document.eyebrow.images"
 	KeyDocEyebrowCharts      = "document.eyebrow.charts"
+	KeyDocEyebrowInfra       = "document.eyebrow.infra"
 	KeyDocPanelSub           = "document.panel.sub"
 	KeyDocStatusUpdatesBold1 = "document.status.updates_bold_one"
 	KeyDocStatusUpdatesRest1 = "document.status.updates_rest_one"
@@ -52,8 +55,11 @@ const (
 	KeyDocStatusImagesRest1  = "document.status.images_rest_one"
 	KeyDocStatusImagesUpTo   = "document.status.images_up_to_date"
 	KeyDocStatusChartsRest   = "document.status.charts_rest"
+	KeyDocStatusInfraRest    = "document.status.infra_rest"
 	KeyDocStatusChartsRest1  = "document.status.charts_rest_one"
+	KeyDocStatusInfraRest1   = "document.status.infra_rest_one"
 	KeyDocStatusChartsUpTo   = "document.status.charts_up_to_date"
+	KeyDocStatusInfraUpTo    = "document.status.infra_up_to_date"
 	KeyDocTypePatch          = "document.type.patch"
 	KeyDocTypeMinor          = "document.type.minor"
 	KeyDocTypeMajor          = "document.type.major"
@@ -88,7 +94,7 @@ const (
 
 // placeholderNames are the placeholders the code fills. A catalog text may use only these.
 var placeholderNames = []string{
-	"charts", "count", "counts", "current", "date", "deps", "emoji", "exit", "images", "msg",
+	"charts", "count", "counts", "current", "date", "deps", "emoji", "exit", "images", "infra", "msg",
 	"name", "packages", "pod", "total", "up_to_date", "updated", "updates", "where",
 }
 
@@ -96,19 +102,19 @@ var placeholderNames = []string{
 var allKeys = []string{
 	KeyLang, KeyFailureTitle, KeyForkTagCaption, KeyForkTagDocument,
 	KeyCaptionHeader, KeyCaptionAllUpToDate, KeyCaptionReposUpToDate, KeyCaptionMoreRepos,
-	KeyCaptionRepoLine, KeyCaptionStats, KeyCaptionTabs, KeyCaptionCharts, KeyCaptionErrors,
+	KeyCaptionRepoLine, KeyCaptionStats, KeyCaptionTabs, KeyCaptionCharts, KeyCaptionInfra, KeyCaptionErrors,
 	KeyCaptionEmojiMajor, KeyCaptionEmojiOther,
 	KeyCountMajor, KeyCountMinor, KeyCountPatch, KeyCountSeparator,
-	KeyDocTitle, KeyDocBrand, KeyDocTabsLabel, KeyDocTabImages, KeyDocTabDeps, KeyDocTabCharts, KeyDocTotal, KeyDocPending,
+	KeyDocTitle, KeyDocBrand, KeyDocTabsLabel, KeyDocTabImages, KeyDocTabDeps, KeyDocTabCharts, KeyDocTabInfra, KeyDocTotal, KeyDocPending,
 	KeyDocUpToDate, KeyDocDistribution, KeyDocStatusUpdatesBold, KeyDocStatusUpdatesRest, KeyDocStatusUpToDate, KeyDocAvailable,
 	KeyDocSummaryEmojiMajor, KeyDocSummaryEmojiMinor, KeyDocSummaryEmojiPatch, KeyDocSummaryCounter,
 	KeyColPackageFile, KeyColRepository, KeyColCurrentImage, KeyColLatestImage, KeyColDependency,
 	KeyColCurrent, KeyColNew, KeyColType,
 	KeyCopyCurrentImage, KeyCopyLatestImage, KeyCopyCopied, KeyCopyCopiedBefore, KeyCopyNewVersion,
 	KeyErrorsHeading, KeyErrorsRoot, KeyErrorsItem, KeyErrorsCount, KeyErrorsCountOne,
-	KeyDocEyebrowDeps, KeyDocEyebrowImages, KeyDocEyebrowCharts, KeyDocPanelSub,
+	KeyDocEyebrowDeps, KeyDocEyebrowImages, KeyDocEyebrowCharts, KeyDocEyebrowInfra, KeyDocPanelSub,
 	KeyDocStatusUpdatesBold1, KeyDocStatusUpdatesRest1, KeyDocStatusImagesRest, KeyDocStatusImagesRest1, KeyDocStatusImagesUpTo,
-	KeyDocStatusChartsRest, KeyDocStatusChartsRest1, KeyDocStatusChartsUpTo,
+	KeyDocStatusChartsRest, KeyDocStatusInfraRest, KeyDocStatusChartsRest1, KeyDocStatusInfraRest1, KeyDocStatusChartsUpTo, KeyDocStatusInfraUpTo,
 	KeyDocTypePatch, KeyDocTypeMinor, KeyDocTypeMajor,
 	KeyDocThemeGroup, KeyDocThemeSystem, KeyDocThemeLight, KeyDocThemeDark,
 	KeyDocExportButton, KeyDocExportTitle, KeyDocExportCopy, KeyDocExportDownload, KeyDocExportClose,
