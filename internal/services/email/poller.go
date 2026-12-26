@@ -9,15 +9,18 @@ import (
 	"automation-hub/internal/models"
 )
 
-// UnreadReader is the transport: it offers each unread email from the senders to handle, and sets the
-// \Seen flag of the emails for which handle returns true.
+// UnreadReader is the transport: it fetches envelopes of unread emails from the senders, downloads
+// bodies only for emails accepted by matches, offers them to handle, and sets the \Seen flag of the
+// emails for which handle returns true.
 type UnreadReader interface {
-	Unread(senders []string, handle func(models.Email) bool) error
+	Unread(senders []string, matches func(models.Email) bool, handle func(models.Email) bool) error
 }
 
-// Dispatcher is what the poller needs from the processors: the senders to search and the dispatch of each email.
+// Dispatcher is what the poller needs from the processors: the senders to search, whether an email
+// matches any processor, and the dispatch of each email.
 type Dispatcher interface {
 	Senders() []string
+	Matches(email models.Email) bool
 	Dispatch(email models.Email) (models.EmailProcessor, error)
 }
 
@@ -56,23 +59,16 @@ func (p *Poller) Run(ctx context.Context) {
 }
 
 func (p *Poller) poll() {
-	if err := p.source.Unread(p.dispatcher.Senders(), p.handle); err != nil {
+	if err := p.source.Unread(p.dispatcher.Senders(), p.dispatcher.Matches, p.handle); err != nil {
 		p.logger.Error("Email poll failed", zap.Error(err))
 	}
 }
 
-// handle dispatches one email. It returns true only when a processor matched, succeeded, and its
-// ShouldMarkAsRead returns true. Every other outcome leaves the email unread.
+// handle dispatches one email. It returns true when a processor matched and succeeded.
+// Every other outcome leaves the email unread.
 func (p *Poller) handle(email models.Email) bool {
 	processor, err := p.dispatcher.Dispatch(email)
 	if err != nil || processor == nil {
-		return false
-	}
-	marker, ok := processor.(models.ReadMarker)
-	if !ok || !marker.ShouldMarkAsRead() {
-		p.logger.Info("Email processed but NOT marked as read",
-			zap.String("from", email.From),
-			zap.String("subject", email.Subject))
 		return false
 	}
 	p.logger.Info("Marking email as read",

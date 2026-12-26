@@ -9,11 +9,14 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
 	"automation-hub/internal/messages"
 )
+
+const testDestinationLimit = 200
 
 type fakeUserLister struct {
 	users []User
@@ -81,6 +84,7 @@ func TestSyncerNewUserCreatesAndNotifies(t *testing.T) {
 	s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
 		ExcludeUsers:   []string{"admin", "authelia"},
 		WarnThreshold:  180,
+		Limit:          testDestinationLimit,
 		TelegramChatID: "999",
 	}, nil)
 
@@ -120,6 +124,7 @@ func TestSyncerExistingDestinationNoChangesNoNotification(t *testing.T) {
 	s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
 		ExcludeUsers:   []string{"admin", "authelia"},
 		WarnThreshold:  1, // even at/above threshold, nothing changed -> no message
+		Limit:          testDestinationLimit,
 		TelegramChatID: "999",
 	}, nil)
 
@@ -154,6 +159,7 @@ func TestSyncerExclusionsEmptyInvalidAndDeduplication(t *testing.T) {
 	s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
 		ExcludeUsers:   []string{"admin", "authelia", "svc-reader"},
 		WarnThreshold:  180,
+		Limit:          testDestinationLimit,
 		TelegramChatID: "999",
 	}, nil)
 
@@ -239,6 +245,7 @@ func TestSyncerCloudflareCreatePartialFailure(t *testing.T) {
 	cf := &fakeDestinationClient{createErr: map[string]error{"bob@example.com": errors.New("400 bad")}}
 	notifier := &fakeNotifier{}
 	s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
+		Limit:          testDestinationLimit,
 		TelegramChatID: "999",
 	}, nil)
 
@@ -255,8 +262,8 @@ func TestSyncerCloudflareCreatePartialFailure(t *testing.T) {
 	if !strings.Contains(notifier.calls[0].msg, "alice@example.com") {
 		t.Errorf("first notification = %s, want created alice", notifier.calls[0].msg)
 	}
-	if !strings.Contains(notifier.calls[1].msg, "cloudflare create") {
-		t.Errorf("second notification = %s, want cloudflare create failure", notifier.calls[1].msg)
+	if !strings.Contains(notifier.calls[1].msg, "cloudflare create: bob@example.com") {
+		t.Errorf("second notification = %s, want cloudflare create failure naming bob@example.com", notifier.calls[1].msg)
 	}
 }
 
@@ -273,6 +280,7 @@ func TestSyncerMessageTruncatesOverTelegramLimit(t *testing.T) {
 
 	s := NewSyncer(&fakeUserLister{users: users}, cf, notifier, mustCatalog(t), SyncerConfig{
 		WarnThreshold:  100,
+		Limit:          testDestinationLimit,
 		TelegramChatID: "999",
 	}, nil)
 
@@ -366,6 +374,7 @@ func TestSyncerEndToEndHTTPTest(t *testing.T) {
 	syncer := NewSyncer(lldapClient, cfClient, notifier, mustCatalog(t), SyncerConfig{
 		ExcludeUsers:   []string{"admin", "authelia"},
 		WarnThreshold:  180,
+		Limit:          testDestinationLimit,
 		TelegramChatID: "12345",
 	}, nil)
 
@@ -376,5 +385,186 @@ func TestSyncerEndToEndHTTPTest(t *testing.T) {
 	}
 	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].msg, "fresh@example.com") {
 		t.Errorf("notifier.calls = %+v", notifier.calls)
+	}
+}
+
+type syncFailureStep struct {
+	lldapErr  error
+	listErr   error
+	createErr map[string]error
+	notifyErr error
+}
+
+func TestSyncerFailureDeduplication(t *testing.T) {
+	errBoom := errors.New("boom")
+	tests := []struct {
+		name      string
+		steps     []syncFailureStep
+		wantCount int
+		wantLast  string
+	}{
+		{
+			name:      "same failure twice sends once",
+			steps:     []syncFailureStep{{lldapErr: errBoom}, {lldapErr: errBoom}},
+			wantCount: 1,
+			wantLast:  "lldap",
+		},
+		{
+			name:      "different failure sends both",
+			steps:     []syncFailureStep{{lldapErr: errBoom}, {listErr: errBoom}},
+			wantCount: 2,
+			wantLast:  "cloudflare list",
+		},
+		{
+			name:      "failure, success, failure sends twice",
+			steps:     []syncFailureStep{{lldapErr: errBoom}, {}, {lldapErr: errBoom}},
+			wantCount: 2,
+			wantLast:  "lldap",
+		},
+		{
+			name:      "failed telegram send retries next run",
+			steps:     []syncFailureStep{{lldapErr: errBoom, notifyErr: errBoom}, {lldapErr: errBoom}},
+			wantCount: 2,
+			wantLast:  "lldap",
+		},
+		{
+			name: "different failed address sends again",
+			steps: []syncFailureStep{
+				{createErr: map[string]error{"a@example.com": errBoom}},
+				{createErr: map[string]error{"a@example.com": errBoom}},
+				{createErr: map[string]error{"b@example.com": errBoom}},
+			},
+			wantCount: 2,
+			wantLast:  "cloudflare create: b@example.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runFailureDedupCase(t, tt.steps, tt.wantCount, tt.wantLast)
+		})
+	}
+}
+
+func runFailureDedupCase(t *testing.T, steps []syncFailureStep, wantCount int, wantLast string) {
+	t.Helper()
+	allUsers := []User{{ID: "a", Email: "a@example.com"}, {ID: "b", Email: "b@example.com"}}
+	lldap := &fakeUserLister{users: allUsers}
+	cf := &fakeDestinationClient{}
+	notifier := &fakeNotifier{}
+	s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
+		Limit:          testDestinationLimit,
+		TelegramChatID: "999",
+	}, nil)
+
+	for _, step := range steps {
+		lldap.err = step.lldapErr
+		cf.listErr = step.listErr
+		cf.createErr = step.createErr
+		notifier.err = step.notifyErr
+		cf.destinations = existingWithout(allUsers, step.createErr)
+		_, _ = s.Run(context.Background())
+	}
+
+	if len(notifier.calls) != wantCount {
+		t.Fatalf("notifications = %d, want %d: %+v", len(notifier.calls), wantCount, notifier.calls)
+	}
+	if !strings.Contains(notifier.calls[len(notifier.calls)-1].msg, wantLast) {
+		t.Errorf("last message = %q, want it to contain %q", notifier.calls[len(notifier.calls)-1].msg, wantLast)
+	}
+}
+
+func existingWithout(users []User, failing map[string]error) []Destination {
+	var existing []Destination
+	for _, u := range users {
+		if _, isFailing := failing[u.Email]; !isFailing {
+			existing = append(existing, Destination{ID: u.ID, Email: u.Email})
+		}
+	}
+	return existing
+}
+
+func TestSyncerCreateFailureEscapesAndTruncates(t *testing.T) {
+	t.Run("escapes html characters in address", func(t *testing.T) {
+		lldap := &fakeUserLister{users: []User{{ID: "u", Email: "a&b@example.com"}}}
+		cf := &fakeDestinationClient{createErr: map[string]error{"a&b@example.com": errors.New("400")}}
+		notifier := &fakeNotifier{}
+		s := NewSyncer(lldap, cf, notifier, mustCatalog(t), SyncerConfig{
+			Limit:          testDestinationLimit,
+			TelegramChatID: "999",
+		}, nil)
+
+		if _, err := s.Run(context.Background()); err == nil {
+			t.Fatal("Run() error = nil, want error")
+		}
+		if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].msg, "cloudflare create: a&amp;b@example.com") {
+			t.Errorf("notifications = %+v, want escaped address", notifier.calls)
+		}
+	})
+
+	t.Run("truncates long address list under telegram limit", func(t *testing.T) {
+		users := make([]User, 150)
+		createErr := make(map[string]error, len(users))
+		for i := range users {
+			addr := fmt.Sprintf("very.long.user.address.%03d@subdomain.example.com", i)
+			users[i] = User{ID: fmt.Sprintf("u%03d", i), Email: addr}
+			createErr[addr] = errors.New("400")
+		}
+		cf := &fakeDestinationClient{createErr: createErr}
+		notifier := &fakeNotifier{}
+		s := NewSyncer(&fakeUserLister{users: users}, cf, notifier, mustCatalog(t), SyncerConfig{
+			Limit:          testDestinationLimit,
+			TelegramChatID: "999",
+		}, nil)
+
+		if _, err := s.Run(context.Background()); err == nil {
+			t.Fatal("Run() error = nil, want error")
+		}
+		if len(notifier.calls) != 1 {
+			t.Fatalf("notifications = %d, want 1", len(notifier.calls))
+		}
+		msg := notifier.calls[0].msg
+		if n := utf8.RuneCountInString(msg); n > telegramMaxMessageRunes {
+			t.Errorf("message length = %d runes, exceeds %d", n, telegramMaxMessageRunes)
+		}
+		if !strings.Contains(msg, "… and ") {
+			t.Errorf("message = %q, want truncation indicator", msg)
+		}
+	})
+}
+
+type threadSafeNotifier struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (n *threadSafeNotifier) SendHTML(string, string) error {
+	n.mu.Lock()
+	n.calls++
+	n.mu.Unlock()
+	return nil
+}
+
+func TestSyncerConcurrentFailuresSendOnce(t *testing.T) {
+	notifier := &threadSafeNotifier{}
+	s := NewSyncer(&fakeUserLister{err: errors.New("down")}, &fakeDestinationClient{}, notifier, mustCatalog(t), SyncerConfig{
+		Limit:          testDestinationLimit,
+		TelegramChatID: "999",
+	}, nil)
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = s.Run(context.Background())
+		}()
+	}
+	wg.Wait()
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if notifier.calls != 1 {
+		t.Errorf("concurrent calls = %d, want 1", notifier.calls)
 	}
 }

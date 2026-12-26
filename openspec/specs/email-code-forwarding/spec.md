@@ -20,6 +20,17 @@ The system SHALL poll the IMAP inbox every `email.polling_interval` seconds. Whe
 - **WHEN** `email.polling_interval` is `-5`
 - **THEN** config loading fails with an error that names `email.polling_interval`
 
+### Requirement: IMAP timeout
+The system SHALL bound IMAP dialing and each IMAP command (`Login`, `Select`, `Search`, `Fetch`, `Store`, `Logout`) with `email.timeout` (default `"30s"`). It MUST NOT leave a connection deadline armed between commands, so slow Telegram delivery MUST NOT drop the connection before marking the email read. A non-string, zero, or negative `email.timeout` MUST fail config loading with an error that names `email.timeout`.
+
+#### Scenario: Default timeout
+- **WHEN** the config has no `timeout` under `email:`
+- **THEN** IMAP dialing and commands use a 30-second timeout
+
+#### Scenario: Non-positive timeout
+- **WHEN** `email.timeout` is `"0s"` or `"-5s"`
+- **THEN** config loading fails with an error that names `email.timeout`
+
 ### Requirement: Unread email search
 Each poll SHALL search the INBOX for unread emails whose From contains each service's `email_from` and process the union; with no service configured, it SHALL search all unread emails. A failed search for one sender MUST be logged with that sender, and the other senders MUST still be searched. A failed connection, login or INBOX select MUST be logged with the IMAP host and error, and the poll MUST end without processing anything.
 
@@ -47,7 +58,7 @@ Every email service MUST have a non-empty `email_from`, or config loading MUST f
 - **THEN** config loading fails with an error that names service `github`
 
 ### Requirement: Processor dispatch
-Each fetched email SHALL be offered to the configured services in config order. The first service whose `email_from` is contained in the From address, and whose `email_subject` list contains a value contained in the Subject, handles the email. An email that no service handles MUST be left unread and MUST NOT be sent to Telegram.
+Each fetched envelope SHALL be offered to the configured services in config order. The first service whose `email_from` is contained in the From address, and whose `email_subject` list contains a value contained in the Subject, handles the email. An email that no service handles MUST be left unread, MUST NOT be sent to Telegram, and MUST NOT write an Info log line on each poll.
 
 #### Scenario: Cloudflare login code
 - **WHEN** an unread email from `noreply@notify.cloudflare.com` with subject `Your login code for devidence.dev` arrives, and the body contains `Use this code directly: 123456`
@@ -60,6 +71,17 @@ Each fetched email SHALL be offered to the configured services in config order. 
 #### Scenario: Unmatched subject
 - **WHEN** an unread email from `noreply@notify.cloudflare.com` with subject `Weekly newsletter` arrives
 - **THEN** no service handles it, no Telegram message is sent, and the email stays unread
+
+### Requirement: Bodies fetched only for matched emails
+Each poll SHALL fetch the message envelopes first, and SHALL fetch `BODY.PEEK[TEXT]` only for the messages that a service accepts. When no envelope matches, the poll MUST NOT issue a second fetch.
+
+#### Scenario: Newsletter from a known sender
+- **WHEN** the inbox holds an unread login code and an unread `Weekly newsletter`, both from `noreply@notify.cloudflare.com`
+- **THEN** only the body of the login code email is fetched
+
+#### Scenario: Nothing matches
+- **WHEN** no unread email matches a service
+- **THEN** the poll ends after the envelope fetch
 
 ### Requirement: Body preparation
 Before extraction, quoted-printable content SHALL be decoded. Unless the service sets `strip_mime_headers: false`, the text up to and including the first blank line (`\n\n` or `\r\n\r\n`) MUST be removed. `strip_mime_headers` defaults to `true`. If the text has no blank line, it is used unchanged.
@@ -77,15 +99,15 @@ Before extraction, quoted-printable content SHALL be decoded. Unless the service
 - **THEN** the `\b\d{6}\b` pattern extracts `111111`
 
 ### Requirement: Pattern extraction
-A service with `extractor: pattern`, which is the default, SHALL extract the first match of `code_pattern` in the prepared text. When the pattern has a capture group that matched a non-empty value, that group is the code; otherwise the whole match is the code. When `code_pattern` is empty, the pattern MUST be `\b[a-zA-Z0-9]{4,8}\b`. An invalid `code_pattern` MUST fail config loading with an error that names the service.
+A service with `extractor: pattern`, which is the default, SHALL extract the first match of `code_pattern` in the prepared text. When the pattern has a capture group that matched a non-empty value, that group is the code; otherwise the whole match is the code. An empty or missing `code_pattern` for `extractor: pattern`, or an invalid `code_pattern`, MUST fail config loading with an error that names the service and `code_pattern`.
 
 #### Scenario: Hex color is not a code
 - **WHEN** service `openai` has `code_pattern: "[^#]\\b(\\d{6})\\b"` and the text is `color:#202123; padding: 0\nIngresa este codigo:\n662575\n`
 - **THEN** the extracted code is `662575`
 
-#### Scenario: Default pattern
-- **WHEN** service `github` has no `code_pattern` and the text is `Use 4821 now`
-- **THEN** the extracted code is `4821`
+#### Scenario: Missing pattern
+- **WHEN** service `github` uses `extractor: pattern` (explicit or default) and has no `code_pattern`
+- **THEN** config loading fails with an error that names service `github` and `code_pattern`
 
 #### Scenario: Invalid pattern
 - **WHEN** service `github` has `code_pattern: "[invalid regex ("`
@@ -123,7 +145,7 @@ A service with `extractor: marker` SHALL find the first `code_markers` entry, in
 - **THEN** config loading fails with an error that names the value `regex`
 
 ### Requirement: Not-found text
-When no code is found, the service SHALL send its `not_found_text` (default `Not found`) through its `telegram_message` instead of a code. The processor MUST log a warning with a preview of at most `email.log_preview_length` characters (default 200) of the text it searched. A negative `email.log_preview_length` MUST fail config loading with an error that names that key; zero or absent means 200. A not-found result is a successful processing run, so the mark-as-read policy applies.
+When no code is found, the service SHALL send its `not_found_text` (default `Not found`) through its `telegram_message` instead of a code. The processor MUST log a warning with a preview of at most `email.log_preview_length` characters (default 200) of the text it searched. A negative `email.log_preview_length` MUST fail config loading with an error that names that key; zero or absent means 200. A not-found result is a successful processing run, so the email is marked as read.
 
 #### Scenario: Configured not-found text
 - **WHEN** service `openai` has `not_found_text: "No code in email"`, its template is `🤖 ChatGPT Code: ` followed by a code block holding `%s`, and the text contains no code
@@ -145,15 +167,11 @@ The service SHALL format the code into its `telegram_message`, which has one `%s
 - **THEN** the failure is logged with the email subject, and the email stays unread so the next poll retries it
 
 ### Requirement: Mark-as-read policy
-After a successful processing run, the matched service's `mark_as_read` decides the email's Seen flag. The flag MUST be set when `mark_as_read` is unset or `true`, and MUST NOT be set when it is `false`. A failed processing run MUST NOT set the flag.
+After a successful processing run, the email's `\Seen` flag MUST be set. A failed processing run MUST NOT set the flag. Old configs that still contain `mark_as_read` MUST load without error.
 
-#### Scenario: Unset means read
-- **WHEN** the Cloudflare email is forwarded and `mark_as_read` is unset
+#### Scenario: Successful forward marks read
+- **WHEN** the Cloudflare email is forwarded successfully
 - **THEN** the email gets the `\Seen` flag
-
-#### Scenario: Explicit false
-- **WHEN** service `openai` has `mark_as_read: false` and the forward succeeds
-- **THEN** the email stays unread, and the next poll forwards it again
 
 #### Scenario: Failed forward
 - **WHEN** the Telegram send fails
@@ -167,8 +185,8 @@ A fetched message without an envelope MUST be processed with an empty ID, subjec
 - **THEN** the poll completes, no Telegram message is sent, and the message stays unread
 
 ### Requirement: Extractor configuration validation
-Config loading MUST fail, with an error that names the service and key, when a service has an invalid regex in `code_pattern` or `code_candidates`, an unknown `extractor`, or `extractor: marker` without `code_markers`. A service with none of the optional keys MUST load with the defaults in the Pattern extraction and Not-found text requirements.
+Config loading MUST fail, with an error that names the service and key, when a service has `extractor: pattern` without `code_pattern`, an invalid regex in `code_pattern` or `code_candidates`, an unknown `extractor`, or `extractor: marker` without `code_markers`. For `extractor: marker`, `code_pattern` remains optional. A valid service with none of the other optional keys MUST load with the defaults in the Not-found text and Body preparation requirements.
 
 #### Scenario: Valid minimal service
-- **WHEN** service `github` has only `email_from`, `email_subject`, `telegram_chat_id` and `telegram_message`
-- **THEN** config loading succeeds and the service uses `extractor: pattern`, the default pattern and `Not found`
+- **WHEN** service `github` has only `email_from`, `email_subject`, `telegram_chat_id`, `telegram_message` and `code_pattern`
+- **THEN** config loading succeeds and the service uses `extractor: pattern`, `strip_mime_headers: true` and `Not found`

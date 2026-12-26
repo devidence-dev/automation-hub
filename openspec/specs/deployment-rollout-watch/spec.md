@@ -58,12 +58,16 @@ A Deployment's generation increase SHALL start a rollout. The system SHALL send 
 - **AND** one completed message is sent for generation 8
 
 ### Requirement: Completed notification
-The system SHALL send one completed message for a generation when the Deployment reports `observedGeneration` at least equal to `generation`, and updated, ready and available replicas equal to the desired replicas.
+The system SHALL send one completed message for a generation when the Deployment reports `observedGeneration` at least equal to `generation`, updated, ready and available replicas equal to the desired replicas, and `status.replicas` equal to `updatedReplicas` (so old pods still terminating or surging do not count as complete).
 
 #### Scenario: Completed
-- **WHEN** generation 8 of `internal-apps/automation-hub` with 2 desired replicas reports 2 updated, 2 ready and 2 available
+- **WHEN** generation 8 of `internal-apps/automation-hub` with 2 desired replicas reports 2 total (`status.replicas`), 2 updated, 2 ready and 2 available
 - **THEN** the chat receives one completed message for `automation-hub` in `internal-apps`, with revision 8
 - **AND** the message includes the duration line when the rollout start was observed (see Requirement: Duration line)
+
+#### Scenario: Surge pods still present
+- **WHEN** generation 8 of a 1-replica Deployment reports 1 updated, 1 ready, 1 available and `status.replicas` 2
+- **THEN** the rollout is not treated as complete and no completed message is sent
 
 ### Requirement: Bot restarts in a watched namespace are reported by the watcher only
 When the bot triggers a restart in a namespace this watcher covers, the watcher SHALL send the rollout's terminal message as for any other rollout, and it is the only result message for that restart. The watcher SHALL NOT suppress or change its messages because of the restart origin; the origin is shown as an additional line (Requirement: Origin line). This resolves the duplicate of the earlier design: the bot sends only an acknowledgement (`restart-commands`).
@@ -97,7 +101,7 @@ A watch message SHALL show the line `👤 <origin>` only when the restart origin
 - **THEN** the line shows the escaped text, not an HTML tag
 
 ### Requirement: Duration line
-The completed and failed messages SHALL show the time from the rollout start to the terminal state, as `⏱️ ready in <duration>` for completed and `⏱️ failed after <duration>` for failed. The duration is rounded to the second. It SHALL be omitted when the rollout start was not observed, which is the case for a rollout in flight at seed time, and SHALL NOT be printed empty. The timed out message keeps its `{timeout}` value and has no duration line.
+The completed and failed messages SHALL show the time from the rollout start to the terminal state, as `⏱️ ready in <duration>` for completed and `⏱️ failed after <duration>` for failed. The duration is rounded to the second. It SHALL be omitted when the rollout start was not observed, which is the case for a rollout in flight at seed time or a generation first seen on a relist, and SHALL NOT be printed empty. The timed out message keeps its `{timeout}` value and has no duration line.
 
 #### Scenario: Duration rendered
 - **WHEN** generation 8 starts at 10:00:00 and completes at 10:00:12
@@ -119,11 +123,15 @@ The timeout check SHALL keep running while the watch is reconnecting, so a rollo
 - **THEN** one timed out message is sent for generation 8 when the timeout passes, before the watch resumes
 
 ### Requirement: Failed notification
-The system SHALL send one failed message for a generation when the `Progressing` condition of the Deployment has reason `ProgressDeadlineExceeded`.
+The system SHALL send one failed message for a generation when the Deployment has `observedGeneration` at least equal to `generation` and its `Progressing` condition has reason `ProgressDeadlineExceeded`. A stale condition left from an earlier generation SHALL NOT fail the new generation.
 
 #### Scenario: Progress deadline exceeded
-- **WHEN** the `Progressing` condition of `infrastructure/github-runner` generation 5 has reason `ProgressDeadlineExceeded`
+- **WHEN** the `Progressing` condition of `infrastructure/github-runner` generation 5 with `observedGeneration` 5 has reason `ProgressDeadlineExceeded`
 - **THEN** the chat receives one failed message for `github-runner` in `infrastructure`, with revision 5
+
+#### Scenario: Stale failure condition on new generation
+- **WHEN** generation 1 failed with `ProgressDeadlineExceeded`, then an event arrives with generation 2, `observedGeneration` 1 and the old condition
+- **THEN** no failed message is sent for generation 2
 
 ### Requirement: Timed out notification
 The system SHALL send one timed out message for a generation that has neither completed nor failed within `deployment_watch.rollout_timeout` of its first observed generation change, or of the seed for a rollout that is in progress at startup. The check SHALL run every `deployment_watch.poll_interval`.
@@ -162,7 +170,7 @@ The texts of started, completed, failed and timed out messages SHALL come from t
 - **THEN** config loading fails with an error that names `watch.completed`
 
 ### Requirement: Watch reconnects from the last resource version
-The watch SHALL resume from the last `resourceVersion` it received after a dropped connection. When the API server answers the watch with `410 Gone` or an `ERROR` event with code 410, the system SHALL relist, rebuild state without sending messages for unchanged Deployments, and watch again.
+The watch SHALL resume from the last `resourceVersion` it received after a dropped connection. When the API server answers the watch with `410 Gone` or an `ERROR` event with code 410, the system SHALL relist, send messages for known Deployments that transitioned during the gap (omitting duration when a new generation was first seen by the relist), record unknown Deployments silently, drop missing Deployments, send nothing for unchanged Deployments, and watch again.
 
 #### Scenario: Dropped connection resumes
 - **WHEN** the watch stream ends after resourceVersion `104233`
@@ -173,6 +181,10 @@ The watch SHALL resume from the last `resourceVersion` it received after a dropp
 - **WHEN** the watch returns `410 Gone` for resourceVersion `99120`
 - **THEN** the system relists all allowlisted Deployments
 - **AND** a Deployment whose generation did not change sends no message
+
+#### Scenario: Transition during relist gap
+- **WHEN** the watch returns `410 Gone` and the relist shows a known Deployment that completed, failed, or started a new generation during the gap
+- **THEN** the transition message is sent and, for a generation first seen on the relist, its duration line is omitted
 
 ### Requirement: Reconnect backoff bounded by config
 Between failed watch attempts the system SHALL wait with exponential backoff that starts at `deployment_watch.reconnect_backoff.min` and never exceeds `deployment_watch.reconnect_backoff.max`. A successful event resets the backoff. Both values MUST be positive, and `min` MUST NOT exceed `max`; otherwise config loading fails naming the key.

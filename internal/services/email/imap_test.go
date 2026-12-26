@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap"
 	"go.uber.org/zap"
@@ -15,16 +20,22 @@ import (
 	"automation-hub/internal/models"
 )
 
+type fetchCall struct {
+	seqNums []uint32
+	items   []imap.FetchItem
+}
+
 // fakeSession is an imapSession with scripted search results, fetched messages and failures.
 type fakeSession struct {
-	loginErr  error
-	selectErr error
-	searchErr map[string]error    // by sender; "" for the search of all unread mail
-	results   map[string][]uint32 // by sender; "" for the search of all unread mail
-	fetched   []*imap.Message
-	fetchErr  error
-	stores    int
-	logouts   int
+	loginErr   error
+	selectErr  error
+	searchErr  map[string]error    // by sender; "" for the search of all unread mail
+	results    map[string][]uint32 // by sender; "" for the search of all unread mail
+	fetched    []*imap.Message
+	fetchCalls []fetchCall
+	fetchErr   error
+	stores     int
+	logouts    int
 }
 
 func (f *fakeSession) Login(string, string) error { return f.loginErr }
@@ -39,14 +50,17 @@ func (f *fakeSession) Search(criteria *imap.SearchCriteria) ([]uint32, error) {
 	return f.results[sender], nil
 }
 
-// Fetch sends the fetched messages whose sequence number was requested, as a server does.
-func (f *fakeSession) Fetch(seqset *imap.SeqSet, _ []imap.FetchItem, ch chan *imap.Message) error {
+// Fetch records the requested items and sequence numbers, then sends matching messages as a server does.
+func (f *fakeSession) Fetch(seqset *imap.SeqSet, items []imap.FetchItem, ch chan *imap.Message) error {
 	defer close(ch)
+	var nums []uint32
 	for _, msg := range f.fetched {
 		if inSeqSet(seqset, msg.SeqNum) {
+			nums = append(nums, msg.SeqNum)
 			ch <- msg
 		}
 	}
+	f.fetchCalls = append(f.fetchCalls, fetchCall{seqNums: nums, items: slices.Clone(items)})
 	return f.fetchErr
 }
 
@@ -71,15 +85,17 @@ func (f *fakeSession) Logout() error {
 }
 
 // newFakeSource returns an IMAPSource whose dial always gives session.
-func newFakeSource(session *fakeSession, logger *zap.Logger) *IMAPSource {
+func newFakeSource(session imapSession, logger *zap.Logger) *IMAPSource {
 	return &IMAPSource{
 		config: config.EmailConfig{Host: "imap.test.com", Port: 993, Username: "user", Password: "pass"},
-		dial: func(string) (imapSession, error) {
+		dial: func(string, time.Duration) (imapSession, error) {
 			return session, nil
 		},
 		logger: logger,
 	}
 }
+
+func matchAll(models.Email) bool { return true }
 
 // messageFrom returns a fetched message whose envelope is from the given address.
 func messageFrom(seqNum uint32, mailbox, host string) *imap.Message {
@@ -112,7 +128,7 @@ func TestUnreadOneSenderFails(t *testing.T) {
 	source := newFakeSource(session, zap.New(logger))
 
 	var offered []models.Email
-	err := source.Unread([]string{openai, cloudflare}, func(email models.Email) bool {
+	err := source.Unread([]string{openai, cloudflare}, matchAll, func(email models.Email) bool {
 		offered = append(offered, email)
 		return true
 	})
@@ -148,7 +164,7 @@ func TestUnreadTwoServicesOneUnrelated(t *testing.T) {
 	source := newFakeSource(session, zap.NewNop())
 
 	offered := make(map[string]int)
-	err := source.Unread([]string{cloudflare, openai}, func(email models.Email) bool {
+	err := source.Unread([]string{cloudflare, openai}, matchAll, func(email models.Email) bool {
 		offered[email.ID]++
 		return true
 	})
@@ -179,7 +195,7 @@ func TestUnreadAllSendersFail(t *testing.T) {
 	source := newFakeSource(session, zap.NewNop())
 
 	called := false
-	err := source.Unread([]string{"a@example.com", "b@example.com"}, func(models.Email) bool {
+	err := source.Unread([]string{"a@example.com", "b@example.com"}, matchAll, func(models.Email) bool {
 		called = true
 		return false
 	})
@@ -195,7 +211,7 @@ func TestUnreadLoginFails(t *testing.T) {
 	session := &fakeSession{loginErr: errors.New("authentication failed")}
 	source := newFakeSource(session, zap.NewNop())
 
-	err := source.Unread([]string{"a@example.com"}, func(models.Email) bool { return true })
+	err := source.Unread([]string{"a@example.com"}, matchAll, func(models.Email) bool { return true })
 	if err == nil || !strings.Contains(err.Error(), "imap.test.com") {
 		t.Errorf("Unread() error = %v, want one naming the host", err)
 	}
@@ -212,7 +228,7 @@ func TestUnreadWithoutSendersSearchesAll(t *testing.T) {
 	source := newFakeSource(session, zap.NewNop())
 
 	var offered int
-	if err := source.Unread(nil, func(models.Email) bool { offered++; return false }); err != nil {
+	if err := source.Unread(nil, matchAll, func(models.Email) bool { offered++; return false }); err != nil {
 		t.Fatalf("Unread() error = %v", err)
 	}
 	if offered != 1 || session.stores != 0 {
@@ -284,4 +300,157 @@ func TestMarkAsReadNilSession(t *testing.T) {
 	source := newFakeSource(&fakeSession{}, zap.NewNop())
 
 	source.markAsRead(nil, 1)
+}
+
+func TestUnreadFetchesBodiesOnlyForMatches(t *testing.T) {
+	msg1 := messageFrom(1, "noreply", "notify.cloudflare.com")
+	msg2 := messageFrom(2, "news", "example.org")
+	noEnv := &imap.Message{SeqNum: 3}
+	tests := []struct {
+		name      string
+		matchFrom string
+		wantCalls []fetchCall
+	}{
+		{
+			name:      "only matching email fetches body",
+			matchFrom: "noreply@notify.cloudflare.com",
+			wantCalls: []fetchCall{
+				{seqNums: []uint32{1, 2, 3}, items: []imap.FetchItem{imap.FetchEnvelope}},
+				{seqNums: []uint32{1}, items: []imap.FetchItem{imap.FetchEnvelope, "BODY.PEEK[TEXT]"}},
+			},
+		},
+		{
+			name:      "no second fetch when nothing matches",
+			matchFrom: "nobody@example.com",
+			wantCalls: []fetchCall{
+				{seqNums: []uint32{1, 2, 3}, items: []imap.FetchItem{imap.FetchEnvelope}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session := &fakeSession{
+				results: map[string][]uint32{"": {1, 2, 3}},
+				fetched: []*imap.Message{msg1, msg2, noEnv},
+			}
+			source := newFakeSource(session, zap.NewNop())
+			err := source.Unread(nil, func(e models.Email) bool { return e.From == tt.matchFrom }, func(models.Email) bool { return true })
+			if err != nil {
+				t.Fatalf("Unread() error = %v", err)
+			}
+			assertFetchCalls(t, session.fetchCalls, tt.wantCalls)
+		})
+	}
+}
+
+func assertFetchCalls(t *testing.T, got, want []fetchCall) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("fetchCalls = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if !slices.Equal(got[i].seqNums, want[i].seqNums) || !slices.Equal(got[i].items, want[i].items) {
+			t.Errorf("fetchCalls[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestUnreadTimeoutOnSilentServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go holdConnectionsOpen(ln)
+
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort() error = %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi() error = %v", err)
+	}
+	const timeout = 80 * time.Millisecond
+	source := NewIMAPSource(config.EmailConfig{Host: host, Port: port, Timeout: timeout}, zap.NewNop())
+	start := time.Now()
+	err = source.Unread(nil, matchAll, func(models.Email) bool { return true })
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), host) {
+		t.Fatalf("Unread() error = %v, want timeout naming %s", err, host)
+	}
+	if elapsed < timeout/2 || elapsed > 2*time.Second {
+		t.Errorf("elapsed = %s, want roughly %s", elapsed, timeout)
+	}
+}
+
+func holdConnectionsOpen(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer func() { _ = conn.Close() }()
+			buf := make([]byte, 16)
+			for {
+				if _, err := conn.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+func TestUnreadSlowHandlerBetweenCommandsMarksRead(t *testing.T) {
+	base := &fakeSession{
+		results: map[string][]uint32{"": {1}},
+		fetched: []*imap.Message{messageFrom(1, "noreply", "notify.cloudflare.com")},
+	}
+	var terminated atomic.Bool
+	wrapped := newTimeoutSession(base, 40*time.Millisecond, func() error {
+		terminated.Store(true)
+		return nil
+	})
+	source := newFakeSource(wrapped, zap.NewNop())
+
+	err := source.Unread(nil, matchAll, func(models.Email) bool {
+		time.Sleep(100 * time.Millisecond)
+		return true
+	})
+	if err != nil {
+		t.Fatalf("Unread() error = %v", err)
+	}
+	if terminated.Load() {
+		t.Error("session was terminated during a slow handler between commands")
+	}
+	if base.stores != 1 {
+		t.Errorf("stores = %d, want 1", base.stores)
+	}
+}
+
+func TestTimeoutSessionTerminatesHangingCommand(t *testing.T) {
+	unblock := make(chan struct{})
+	var terminated atomic.Bool
+	session := newTimeoutSession(&blockingSession{unblock: unblock}, 30*time.Millisecond, func() error {
+		terminated.Store(true)
+		close(unblock)
+		return nil
+	})
+	if err := session.Login("u", "p"); err == nil {
+		t.Fatal("Login() error = nil, want error after termination")
+	}
+	if !terminated.Load() {
+		t.Error("terminate was not called for hanging command")
+	}
+}
+
+type blockingSession struct {
+	fakeSession
+	unblock <-chan struct{}
+}
+
+func (b *blockingSession) Login(string, string) error {
+	<-b.unblock
+	return errors.New("connection closed")
 }

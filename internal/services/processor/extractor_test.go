@@ -25,7 +25,6 @@ func TestPatternExtractor(t *testing.T) {
 			wantFound: true,
 		},
 		{name: "whole match without a group", pattern: `\b\d{6}\b`, text: "Code: 123456", wantCode: "123456", wantFound: true},
-		{name: "default pattern", pattern: "", text: "Use 4821 now", wantCode: "4821", wantFound: true},
 		{name: "no match", pattern: `\b\d{6}\b`, text: "no digits here", wantFound: false},
 		{name: "empty match is not found", pattern: `\d*`, text: "abc", wantFound: false},
 	}
@@ -37,6 +36,12 @@ func TestPatternExtractor(t *testing.T) {
 				t.Errorf("Extract() = (%q, %v), want (%q, %v)", code, found, tt.wantCode, tt.wantFound)
 			}
 		})
+	}
+}
+
+func TestPatternExtractor_RequiresCodePattern(t *testing.T) {
+	if _, err := newCodeExtractor(config.ServiceProcessorConfig{}, config.DefaultLogPreviewLength, zap.NewNop()); err == nil {
+		t.Fatal("newCodeExtractor() error = nil, want error for missing code_pattern")
 	}
 }
 

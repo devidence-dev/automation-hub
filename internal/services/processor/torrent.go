@@ -49,7 +49,7 @@ func (p *TorrentProcessor) Process(notification models.TorrentNotification) erro
 			return err
 		}
 	}
-	return p.notifier.Notify(notification.TorrentName, notification.SavePath)
+	return p.notifier.Notify(telegram.EscapeMarkdown(notification.TorrentName), telegram.EscapeMarkdown(notification.SavePath))
 }
 
 // sendCard sends the metadata card. handled=false means no card was attempted and the template should be sent.

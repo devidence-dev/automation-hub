@@ -35,6 +35,7 @@ type Deployment struct {
 	Generation         int64
 	ObservedGeneration int64
 	Replicas           int32 // desired replicas; defaults to 1 when spec.replicas is omitted
+	StatusReplicas     int32 // status.replicas; includes old pods still terminating or surging
 	UpdatedReplicas    int32
 	ReadyReplicas      int32
 	AvailableReplicas  int32
@@ -46,10 +47,12 @@ type Deployment struct {
 	Conditions         []DeploymentCondition
 }
 
-// RolloutComplete reports whether the Deployment's current generation is fully rolled out.
+// RolloutComplete reports whether the Deployment's current generation is fully rolled out,
+// matching `kubectl rollout status` so old pods still terminating or surging do not count as done.
 func (d Deployment) RolloutComplete() bool {
 	return d.ObservedGeneration >= d.Generation &&
 		d.UpdatedReplicas == d.Replicas &&
+		d.StatusReplicas == d.UpdatedReplicas &&
 		d.ReadyReplicas == d.Replicas &&
 		d.AvailableReplicas == d.Replicas
 }
@@ -85,6 +88,7 @@ type rawDeployment struct {
 	} `json:"spec"`
 	Status struct {
 		ObservedGeneration int64                 `json:"observedGeneration"`
+		Replicas           int32                 `json:"replicas"`
 		UpdatedReplicas    int32                 `json:"updatedReplicas"`
 		ReadyReplicas      int32                 `json:"readyReplicas"`
 		AvailableReplicas  int32                 `json:"availableReplicas"`
@@ -116,6 +120,7 @@ func (r rawDeployment) summary() Deployment {
 		Generation:         r.Metadata.Generation,
 		ObservedGeneration: r.Status.ObservedGeneration,
 		Replicas:           replicas,
+		StatusReplicas:     r.Status.Replicas,
 		UpdatedReplicas:    r.Status.UpdatedReplicas,
 		ReadyReplicas:      r.Status.ReadyReplicas,
 		AvailableReplicas:  r.Status.AvailableReplicas,

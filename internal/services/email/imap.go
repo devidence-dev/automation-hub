@@ -3,7 +3,9 @@ package email
 import (
 	"fmt"
 	"io"
+	"net"
 	"strings"
+	"time"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
@@ -23,10 +25,77 @@ type imapSession interface {
 	Logout() error
 }
 
+// timeoutSession wraps an imapSession so each command terminates the connection if it exceeds
+// timeout. The timer stops when the command returns, so slow work between commands never drops it.
+type timeoutSession struct {
+	next      imapSession
+	timeout   time.Duration
+	terminate func() error
+}
+
+func newTimeoutSession(next imapSession, timeout time.Duration, terminate func() error) imapSession {
+	if timeout <= 0 || terminate == nil {
+		return next
+	}
+	return &timeoutSession{next: next, timeout: timeout, terminate: terminate}
+}
+
+func (t *timeoutSession) run(fn func() error) error {
+	timer := time.AfterFunc(t.timeout, func() {
+		_ = t.terminate()
+	})
+	defer timer.Stop()
+	return fn()
+}
+
+func (t *timeoutSession) Login(username, password string) error {
+	return t.run(func() error {
+		return t.next.Login(username, password)
+	})
+}
+
+func (t *timeoutSession) Select(name string, readOnly bool) (*imap.MailboxStatus, error) {
+	var status *imap.MailboxStatus
+	err := t.run(func() error {
+		var callErr error
+		status, callErr = t.next.Select(name, readOnly)
+		return callErr
+	})
+	return status, err
+}
+
+func (t *timeoutSession) Search(criteria *imap.SearchCriteria) ([]uint32, error) {
+	var ids []uint32
+	err := t.run(func() error {
+		var callErr error
+		ids, callErr = t.next.Search(criteria)
+		return callErr
+	})
+	return ids, err
+}
+
+func (t *timeoutSession) Fetch(seqset *imap.SeqSet, items []imap.FetchItem, ch chan *imap.Message) error {
+	return t.run(func() error {
+		return t.next.Fetch(seqset, items, ch)
+	})
+}
+
+func (t *timeoutSession) Store(seqset *imap.SeqSet, item imap.StoreItem, value interface{}, ch chan *imap.Message) error {
+	return t.run(func() error {
+		return t.next.Store(seqset, item, value, ch)
+	})
+}
+
+func (t *timeoutSession) Logout() error {
+	return t.run(func() error {
+		return t.next.Logout()
+	})
+}
+
 // IMAPSource is the go-imap transport: it connects, searches unread mail per sender, fetches and flags it.
 type IMAPSource struct {
 	config config.EmailConfig
-	dial   func(addr string) (imapSession, error)
+	dial   func(addr string, timeout time.Duration) (imapSession, error)
 	logger *zap.Logger
 }
 
@@ -38,17 +107,19 @@ func NewIMAPSource(config config.EmailConfig, logger *zap.Logger) *IMAPSource {
 	}
 }
 
-func dialTLS(addr string) (imapSession, error) {
-	session, err := client.DialTLS(addr, nil)
+func dialTLS(addr string, timeout time.Duration) (imapSession, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	session, err := client.DialWithDialerTLS(dialer, addr, nil)
 	if err != nil {
 		return nil, err
 	}
-	return session, nil
+	// Do not set session.Timeout: go-imap leaves its deadline armed between commands.
+	return newTimeoutSession(session, timeout, session.Terminate), nil
 }
 
-// Unread connects, logs in, selects INBOX and offers each unread email from senders to handle. Errors
-// wrap the IMAP host; the poller logs them.
-func (s *IMAPSource) Unread(senders []string, handle func(models.Email) bool) error {
+// Unread connects, logs in, selects INBOX, fetches envelopes first, then fetches bodies only for
+// emails accepted by matches and offers them to handle. Errors wrap the IMAP host; the poller logs them.
+func (s *IMAPSource) Unread(senders []string, matches func(models.Email) bool, handle func(models.Email) bool) error {
 	session, err := s.connect()
 	if err != nil {
 		return err
@@ -59,12 +130,16 @@ func (s *IMAPSource) Unread(senders []string, handle func(models.Email) bool) er
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	return s.fetch(session, ids, handle)
+	matchedIDs, err := s.fetchEnvelopes(session, ids, matches)
+	if err != nil || len(matchedIDs) == 0 {
+		return err
+	}
+	return s.fetchBodies(session, matchedIDs, handle)
 }
 
 func (s *IMAPSource) connect() (imapSession, error) {
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
-	session, err := s.dial(addr)
+	session, err := s.dial(addr, s.config.EffectiveTimeout())
 	if err != nil {
 		return nil, fmt.Errorf("imap %s: connect: %w", s.config.Host, err)
 	}
@@ -138,7 +213,39 @@ func unreadCriteria(sender string) *imap.SearchCriteria {
 	return criteria
 }
 
-func (s *IMAPSource) fetch(session imapSession, ids []uint32, handle func(models.Email) bool) error {
+type fetchedEmail struct {
+	seqNum uint32
+	email  models.Email
+}
+
+// fetchEnvelopes downloads only envelopes for ids and returns the sequence numbers accepted by matches.
+func (s *IMAPSource) fetchEnvelopes(session imapSession, ids []uint32, matches func(models.Email) bool) ([]uint32, error) {
+	seqset := new(imap.SeqSet)
+	seqset.AddNum(ids...)
+
+	messages := make(chan *imap.Message, len(ids))
+	done := make(chan error, 1)
+
+	go func() {
+		done <- session.Fetch(seqset, []imap.FetchItem{imap.FetchEnvelope}, messages)
+	}()
+
+	var matched []uint32
+	for msg := range messages {
+		if matches(s.parseMessage(msg)) {
+			matched = append(matched, msg.SeqNum)
+		}
+	}
+
+	if err := <-done; err != nil {
+		return nil, fmt.Errorf("imap %s: fetch envelopes: %w", s.config.Host, err)
+	}
+	return matched, nil
+}
+
+// fetchBodies downloads envelopes and text bodies for ids, finishes Fetch before calling handle
+// (so slow handlers never run under Fetch's timer), and marks handled emails read.
+func (s *IMAPSource) fetchBodies(session imapSession, ids []uint32, handle func(models.Email) bool) error {
 	seqset := new(imap.SeqSet)
 	seqset.AddNum(ids...)
 
@@ -148,21 +255,22 @@ func (s *IMAPSource) fetch(session imapSession, ids []uint32, handle func(models
 	go func() {
 		done <- session.Fetch(seqset, []imap.FetchItem{
 			imap.FetchEnvelope,
-			imap.FetchBodyStructure,
 			"BODY.PEEK[TEXT]",
-			imap.FetchFlags,
-			imap.FetchUid,
 		}, messages)
 	}()
 
+	var emails []fetchedEmail
 	for msg := range messages {
-		if handle(s.parseMessage(msg)) {
-			s.markAsRead(session, msg.SeqNum)
-		}
+		emails = append(emails, fetchedEmail{seqNum: msg.SeqNum, email: s.parseMessage(msg)})
 	}
 
 	if err := <-done; err != nil {
 		return fmt.Errorf("imap %s: fetch: %w", s.config.Host, err)
+	}
+	for _, item := range emails {
+		if handle(item.email) {
+			s.markAsRead(session, item.seqNum)
+		}
 	}
 	return nil
 }

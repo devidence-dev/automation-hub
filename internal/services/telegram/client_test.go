@@ -1,15 +1,19 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1260,4 +1264,195 @@ func writeTelegramRateLimit(w http.ResponseWriter, retryAfter int) {
 		"description": "Too Many Requests: retry after 1",
 		"parameters":  map[string]interface{}{"retry_after": retryAfter},
 	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func newClosedServerClient(t *testing.T, token string) (*Client, *observer.ObservedLogs) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			writeTelegramResponse(w, map[string]interface{}{"id": 1, "is_bot": true, "first_name": "Test"})
+		}
+	}))
+	core, logs := observer.New(zap.DebugLevel)
+	cfg := Config{
+		Token:         token,
+		Logger:        zap.New(core),
+		PollTimeout:   time.Second,
+		MaxAttempts:   1,
+		RetryBackoff:  time.Millisecond,
+		MaxRetryAfter: time.Second,
+	}
+	client := newClient(cfg, server.Client(), server.URL+"/bot%s/%s", noSleep)
+	server.Close()
+	return client, logs
+}
+
+func TestTokenNotLeakedOnRefusedConnection(t *testing.T) {
+	const secret = "123456:SUPER_SECRET_TOKEN"
+	tests := []struct {
+		name string
+		run  func(t *testing.T, c *Client, stdLog *syncBuffer) error
+	}{
+		{
+			name: "send",
+			run: func(_ *testing.T, c *Client, _ *syncBuffer) error {
+				return c.SendMessage("123", "hello")
+			},
+		},
+		{
+			name: "SetMyCommands",
+			run: func(_ *testing.T, c *Client, _ *syncBuffer) error {
+				return c.SetMyCommands([]tgbotapi.BotCommand{{Command: "ping", Description: "ping"}})
+			},
+		},
+		{
+			name: "polling",
+			run: func(t *testing.T, c *Client, stdLog *syncBuffer) error {
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					c.StartPolling(ctx, func(tgbotapi.Update) {})
+				}()
+				waitForStdLog(t, stdLog, "Failed to get updates")
+				cancel()
+				<-done
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdLog := &syncBuffer{}
+			prevOut := log.Writer()
+			log.SetOutput(stdLog)
+			_ = tgbotapi.SetLogger(log.New(stdLog, "", log.LstdFlags))
+			t.Cleanup(func() {
+				log.SetOutput(prevOut)
+				_ = tgbotapi.SetLogger(log.Default())
+			})
+
+			client, logs := newClosedServerClient(t, secret)
+			err := tt.run(t, client, stdLog)
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Errorf("returned error leaks token: %v", err)
+			}
+			if strings.Contains(stdLog.String(), secret) {
+				t.Errorf("stdlib log leaks token: %s", stdLog.String())
+			}
+			assertNoTokenInLogs(t, logs, secret)
+		})
+	}
+}
+
+func assertNoTokenInLogs(t *testing.T, logs *observer.ObservedLogs, secret string) {
+	t.Helper()
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, secret) {
+			t.Errorf("zap log message leaks token: %+v", entry)
+		}
+		for k, v := range entry.ContextMap() {
+			if strings.Contains(fmt.Sprint(v), secret) {
+				t.Errorf("zap log field %q leaks token: %v", k, v)
+			}
+		}
+	}
+}
+
+func waitForStdLog(t *testing.T, buf *syncBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), want) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("stdlib log did not contain %q; got %q", want, buf.String())
+}
+
+func TestStripURLError(t *testing.T) {
+	const secret = "123456:SECRET"
+	tests := []struct {
+		name      string
+		err       error
+		wantIs    error
+		wantRetry bool
+	}{
+		{
+			name:      "deadline exceeded preserved and retryable",
+			err:       &url.Error{Op: "Post", URL: "https://api.telegram.org/bot" + secret + "/sendMessage", Err: context.DeadlineExceeded},
+			wantIs:    context.DeadlineExceeded,
+			wantRetry: true,
+		},
+		{
+			name:      "canceled preserved and retryable",
+			err:       &url.Error{Op: "Post", URL: "https://api.telegram.org/bot" + secret + "/getUpdates", Err: context.Canceled},
+			wantIs:    context.Canceled,
+			wantRetry: true,
+		},
+		{
+			name:      "nested url.Error stripped",
+			err:       &url.Error{Op: "Post", URL: "https://example.com/" + secret, Err: &url.Error{Op: "Get", URL: "https://inner/" + secret, Err: context.DeadlineExceeded}},
+			wantIs:    context.DeadlineExceeded,
+			wantRetry: true,
+		},
+		{
+			name:      "nil inner error",
+			err:       &url.Error{Op: "Post", URL: "https://example.com/" + secret},
+			wantRetry: true,
+		},
+		{
+			name:      "non-url error unchanged",
+			err:       context.Canceled,
+			wantIs:    context.Canceled,
+			wantRetry: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := stripURLError(tt.err)
+			if strings.Contains(got.Error(), secret) {
+				t.Errorf("error leaks token: %v", got)
+			}
+			if tt.wantIs != nil && !errors.Is(got, tt.wantIs) {
+				t.Errorf("errors.Is(%v, %v) = false", got, tt.wantIs)
+			}
+			if retryable(got) != tt.wantRetry {
+				t.Errorf("retryable(%v) = %v, want %v", got, retryable(got), tt.wantRetry)
+			}
+		})
+	}
+}
+
+func TestEscapeMarkdown(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"/data/tv_shows", `/data/tv\_shows`},
+		{"Show_*[1080p]`x`", `Show\_\*\[1080p]` + "\\`x\\`"},
+	}
+	for _, tt := range tests {
+		if got := EscapeMarkdown(tt.in); got != tt.want {
+			t.Errorf("EscapeMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
 }

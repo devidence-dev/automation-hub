@@ -82,6 +82,7 @@ type DeploymentReducer struct {
 	debounce         time.Duration
 	rolloutTimeout   time.Duration
 	originAnnotation string
+	seeded           bool
 	state            map[deploymentKey]*rolloutState
 }
 
@@ -95,36 +96,45 @@ func NewDeploymentReducer(cfg DeploymentReducerConfig) *DeploymentReducer {
 	}
 }
 
-// Seed records initial or relisted Deployment state silently without emitting any messages.
-// A rollout already in progress at seed time has reportedStart=true (so it never sends started),
-// startObserved=false (so duration is omitted), baseline=nil, and startedAt=now (so rollout_timeout
-// counts from seed time). A Deployment already at ProgressDeadlineExceeded or already RolloutComplete
-// is marked terminal and sends nothing.
-func (r *DeploymentReducer) Seed(items []kube.Deployment, now time.Time) {
+// Seed records initial or relisted Deployment state. The first seed is silent for everything.
+// On a later seed (relist after 410), already-known Deployments go through the same transition
+// logic as a watch event and return their messages (with startObserved=false when a new generation
+// is first seen on the relist), unknown Deployments are recorded silently, and missing Deployments
+// are dropped.
+func (r *DeploymentReducer) Seed(items []kube.Deployment, now time.Time) []Message {
+	firstSeed := !r.seeded
+	r.seeded = true
 	next := make(map[deploymentKey]*rolloutState, len(items))
+	var msgs []Message
 	for _, d := range items {
 		key := deploymentKey{namespace: d.Namespace, name: d.Name}
-		if prev, ok := r.state[key]; ok && prev.generation == d.Generation {
-			next[key] = r.refreshSeededState(prev, d)
+		prev, exists := r.state[key]
+		if firstSeed || !exists {
+			next[key] = r.seedDeploymentState(d, now)
 			continue
 		}
-		next[key] = r.seedDeploymentState(d, now)
+		st, out := r.relistDeployment(prev, d, now)
+		next[key] = st
+		msgs = append(msgs, out...)
 	}
 	r.state = next
+	return msgs
 }
 
-func (r *DeploymentReducer) refreshSeededState(prev *rolloutState, d kube.Deployment) *rolloutState {
-	cp := *prev
-	cp.revision = deploymentRevision(d)
-	cp.origin = r.originOf(d)
-	cp.current = *cloneDeployment(d)
-	if !cp.terminal && (progressDeadlineExceeded(d) || d.RolloutComplete()) {
-		cp.terminal = true
-		cp.inFlight = false
-		cp.reportedStart = true
-		cp.baseline = nil
+func (r *DeploymentReducer) relistDeployment(prev *rolloutState, d kube.Deployment, now time.Time) (*rolloutState, []Message) {
+	if d.Generation < prev.generation {
+		return prev, nil
 	}
-	return &cp
+	if d.Generation > prev.generation {
+		return prev, r.applyGenerationBump(prev, d, now, false)
+	}
+	prev.revision = deploymentRevision(d)
+	prev.origin = r.originOf(d)
+	prev.current = *cloneDeployment(d)
+	if !prev.inFlight || prev.terminal {
+		return prev, nil
+	}
+	return prev, r.checkTerminal(prev, d, now)
 }
 
 func (r *DeploymentReducer) seedDeploymentState(d kube.Deployment, now time.Time) *rolloutState {
@@ -169,7 +179,7 @@ func (r *DeploymentReducer) Apply(ev Event[kube.Deployment], now time.Time) []Me
 		return nil
 	}
 	if d.Generation > st.generation {
-		return r.applyGenerationBump(st, d, now)
+		return r.applyGenerationBump(st, d, now, true)
 	}
 
 	st.revision = deploymentRevision(d)
@@ -181,7 +191,7 @@ func (r *DeploymentReducer) Apply(ev Event[kube.Deployment], now time.Time) []Me
 	return r.checkTerminal(st, d, now)
 }
 
-func (r *DeploymentReducer) applyGenerationBump(st *rolloutState, d kube.Deployment, now time.Time) []Message {
+func (r *DeploymentReducer) applyGenerationBump(st *rolloutState, d kube.Deployment, now time.Time, startObserved bool) []Message {
 	if !st.inFlight {
 		st.baseline = cloneDeployment(st.current)
 	}
@@ -190,7 +200,7 @@ func (r *DeploymentReducer) applyGenerationBump(st *rolloutState, d kube.Deploym
 	st.origin = r.originOf(d)
 	st.current = *cloneDeployment(d)
 	st.startedAt = now
-	st.startObserved = true
+	st.startObserved = startObserved
 	st.debounceUntil = now.Add(r.debounce)
 	st.reportedStart = false
 	st.terminal = false
@@ -379,6 +389,9 @@ func cloneDeployment(d kube.Deployment) *kube.Deployment {
 }
 
 func progressDeadlineExceeded(d kube.Deployment) bool {
+	if d.ObservedGeneration < d.Generation {
+		return false
+	}
 	for _, c := range d.Conditions {
 		if c.Type == conditionTypeProgressing && c.Reason == reasonProgressDeadlineExceeded {
 			return true

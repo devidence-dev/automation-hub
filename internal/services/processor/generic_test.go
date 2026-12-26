@@ -60,9 +60,6 @@ func TestNewGenericEmailProcessor_CustomPattern(t *testing.T) {
 
 	p := newTestProcessor(t, "custom_service", cfg)
 
-	if p.GetName() != "custom_service" {
-		t.Errorf("Expected name custom_service, got %s", p.GetName())
-	}
 	if p.GetSender() != "test@example.com" {
 		t.Errorf("Expected sender test@example.com, got %s", p.GetSender())
 	}
@@ -73,6 +70,7 @@ func TestNewGenericEmailProcessor_InvalidPatternFails(t *testing.T) {
 		name string
 		cfg  config.ServiceProcessorConfig
 	}{
+		{name: "missing code_pattern", cfg: config.ServiceProcessorConfig{}},
 		{name: "invalid code_pattern", cfg: config.ServiceProcessorConfig{CodePattern: `[invalid regex (`}},
 		{name: "invalid candidate", cfg: config.ServiceProcessorConfig{Extractor: config.ExtractorMarker, CodeMarkers: []string{"x"}, CodeCandidates: []string{"("}}},
 		{name: "unknown extractor", cfg: config.ServiceProcessorConfig{Extractor: "regex"}},
@@ -99,6 +97,7 @@ func TestShouldProcess(t *testing.T) {
 	cfg := config.ServiceProcessorConfig{
 		EmailFrom:    "alert@service.com",
 		EmailSubject: []string{"Verification", "Login Code"},
+		CodePattern:  `\b\d{6}\b`,
 	}
 
 	p := newTestProcessor(t, "test", cfg)
@@ -147,26 +146,6 @@ func TestShouldProcess(t *testing.T) {
 			result := p.ShouldProcess(tt.email)
 			if result != tt.expected {
 				t.Errorf("ShouldProcess() = %v, expected %v", result, tt.expected)
-			}
-		})
-	}
-}
-
-func TestShouldMarkAsRead(t *testing.T) {
-	tests := []struct {
-		name       string
-		markAsRead *bool
-		want       bool
-	}{
-		{name: "unset means read", markAsRead: nil, want: true},
-		{name: "explicit true", markAsRead: boolPtr(true), want: true},
-		{name: "explicit false", markAsRead: boolPtr(false), want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p := newTestProcessor(t, "service", config.ServiceProcessorConfig{MarkAsRead: tt.markAsRead})
-			if got := p.ShouldMarkAsRead(); got != tt.want {
-				t.Errorf("ShouldMarkAsRead() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -254,13 +233,16 @@ func TestExtractCode_IgnoresHexColor(t *testing.T) {
 	}
 }
 
-// TestNoNameDefaults checks that a service's name alone changes nothing: "cloudflare" without keys
-// strips the headers and uses the generic pattern.
+// TestNoNameDefaults checks that a service's name alone changes nothing: "cloudflare" without
+// strip_mime_headers: false still strips the headers.
 func TestNoNameDefaults(t *testing.T) {
-	p := newTestProcessor(t, "cloudflare", config.ServiceProcessorConfig{EmailFrom: "test@example.com"})
+	p := newTestProcessor(t, "cloudflare", config.ServiceProcessorConfig{
+		EmailFrom:   "test@example.com",
+		CodePattern: `\b\d{6}\b`,
+	})
 	got := p.extractCode("Subject: Code 111111\n\nYour code is 222222")
-	if got != "Your" {
-		t.Errorf("extractCode() = %q, want Your (generic pattern after the headers)", got)
+	if got != "222222" {
+		t.Errorf("extractCode() = %q, want 222222 (headers stripped by default)", got)
 	}
 }
 
@@ -345,7 +327,7 @@ func TestGenericEmailProcessor_Process(t *testing.T) {
 }
 
 func TestStripMIMEHeaders(t *testing.T) {
-	p := newTestProcessor(t, "test", config.ServiceProcessorConfig{})
+	p := newTestProcessor(t, "test", config.ServiceProcessorConfig{CodePattern: `\b\d{6}\b`})
 
 	tests := []struct {
 		name     string
@@ -389,7 +371,7 @@ func TestTruncateString(t *testing.T) {
 }
 
 func TestDecodeQuotedPrintable(t *testing.T) {
-	p := newTestProcessor(t, "test", config.ServiceProcessorConfig{})
+	p := newTestProcessor(t, "test", config.ServiceProcessorConfig{CodePattern: `\b\d{6}\b`})
 
 	quoted := "Hello=20World=21"
 	decoded := p.decodeQuotedPrintable(quoted)

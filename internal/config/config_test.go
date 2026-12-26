@@ -37,10 +37,9 @@ email:
         email_subject: ["Verification Code"]
         telegram_chat_id: "123456"
         telegram_message: "Code: %s"
+        code_pattern: "\\b\\d{6}\\b"
 telegram:
   bot_token: "test_bot_token"
-  chat_ids:
-    admin: "123456"
 hook:
   - name: "qbittorrent"
     path: "/webhook/qbittorrent"

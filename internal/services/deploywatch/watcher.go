@@ -110,7 +110,8 @@ func (w *Watcher[T]) listAndSeed(ctx context.Context, st *loopState) bool {
 		return w.backoffWait(ctx, st)
 	}
 	w.mu.Lock()
-	w.reducer.Seed(items, w.now())
+	msgs := w.reducer.Seed(items, w.now())
+	w.dispatch(msgs)
 	w.seeded = true
 	w.mu.Unlock()
 	st.rv = listRV

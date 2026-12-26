@@ -26,6 +26,7 @@ const (
 	keyServerReadTimeout                 = "server.read_timeout"
 	keyServerWriteTimeout                = "server.write_timeout"
 	keyServerShutdownTimeout             = "server.shutdown_timeout"
+	keyEmailTimeout                      = "email.timeout"
 	keyTelegramPollTimeout               = "telegram.http.poll_timeout"
 	keyTelegramResponseHeaderTimeout     = "telegram.http.response_header_timeout"
 	keyTelegramExpectContinueTimeout     = "telegram.http.expect_continue_timeout"
@@ -57,10 +58,11 @@ const (
 // Defaults of the email and webhook processing settings. Each applies when its key is absent or zero.
 const (
 	DefaultPollingInterval     = 60 * time.Second
-	DefaultCodePattern         = `\b[a-zA-Z0-9]{4,8}\b`
+	DefaultEmailTimeout        = 30 * time.Second
 	DefaultNotFoundText        = "Not found"
 	DefaultLogPreviewLength    = 200
-	DefaultWebhookMaxBodyBytes = 1 << 20 // 1 MiB
+	DefaultWebhookMaxBodyBytes = 1 << 20           // 1 MiB
+	DefaultWebhookTokenHeader  = "X-Webhook-Token" //nolint:gosec // G101 false positive: HTTP header name, not a credential
 )
 
 // Extractor values of a service: the regex strategy and the marker strategy.
@@ -115,19 +117,20 @@ const (
 
 // Defaults of the HTTP settings. Each equals the value the code used before the settings were configurable.
 const (
-	defaultServerReadTimeout     = 15 * time.Second
-	defaultServerWriteTimeout    = 15 * time.Second
-	defaultServerShutdownTimeout = 30 * time.Second
-	defaultGitHubAPIURL          = "https://api.github.com"
-	defaultGitHubTimeout         = 30 * time.Second
-	defaultGitHubDialTimeout     = 30 * time.Second
-	defaultKubernetesTimeout     = 15 * time.Second
-	defaultDialTimeout           = 10 * time.Second // Telegram and Kubernetes
-	defaultTLSHandshakeTimeout   = 10 * time.Second
-	defaultKeepAlive             = 30 * time.Second
-	defaultMaxIdleConns          = 100
-	defaultIdleConnTimeout       = 90 * time.Second
-	defaultTelegramPollTimeout   = 30 * time.Second
+	defaultServerReadTimeout          = 15 * time.Second
+	defaultServerWriteTimeout         = 15 * time.Second
+	defaultServerShutdownTimeout      = 30 * time.Second
+	defaultGitHubAPIURL               = "https://api.github.com"
+	defaultGitHubTimeout              = 30 * time.Second
+	defaultGitHubDialTimeout          = 30 * time.Second
+	defaultKubernetesTimeout          = 15 * time.Second
+	defaultKubernetesMaxResponseBytes = int64(16 << 20)  // 16 MiB; cluster-wide Deployment lists exceed 1 MiB
+	defaultDialTimeout                = 10 * time.Second // Telegram and Kubernetes
+	defaultTLSHandshakeTimeout        = 10 * time.Second
+	defaultKeepAlive                  = 30 * time.Second
+	defaultMaxIdleConns               = 100
+	defaultIdleConnTimeout            = 90 * time.Second
+	defaultTelegramPollTimeout        = 30 * time.Second
 	// The Telegram request and header timeouts are poll_timeout plus these margins, when their keys are absent.
 	defaultTelegramTimeoutMargin = 10 * time.Second
 	defaultTelegramHeaderMargin  = 5 * time.Second
@@ -183,6 +186,7 @@ type EmailConfig struct {
 	Username         string          `mapstructure:"username"`
 	Password         string          `mapstructure:"password"`
 	PollingInterval  int             `mapstructure:"polling_interval"`   // en segundos
+	Timeout          time.Duration   `mapstructure:"timeout"`            // per-dial and per-command IMAP timeout
 	LogPreviewLength int             `mapstructure:"log_preview_length"` // characters of searched text in warnings
 	Services         []ServiceConfig `mapstructure:"services"`
 }
@@ -193,6 +197,14 @@ func (e EmailConfig) EffectivePollingInterval() time.Duration {
 		return DefaultPollingInterval
 	}
 	return time.Duration(e.PollingInterval) * time.Second
+}
+
+// EffectiveTimeout returns the IMAP timeout, DefaultEmailTimeout when unset.
+func (e EmailConfig) EffectiveTimeout() time.Duration {
+	if e.Timeout <= 0 {
+		return DefaultEmailTimeout
+	}
+	return e.Timeout
 }
 
 // EffectiveLogPreviewLength returns the preview cap of log warnings, DefaultLogPreviewLength when unset.
@@ -213,8 +225,7 @@ type ServiceProcessorConfig struct {
 	EmailSubject    []string `mapstructure:"email_subject"`
 	TelegramChatID  string   `mapstructure:"telegram_chat_id"`
 	TelegramMessage string   `mapstructure:"telegram_message"`
-	CodePattern     string   `mapstructure:"code_pattern,omitempty"` // optional custom regex
-	MarkAsRead      *bool    `mapstructure:"mark_as_read,omitempty"` // optional; defaults to true
+	CodePattern     string   `mapstructure:"code_pattern,omitempty"` // required for pattern, optional fallback for marker
 	// Extractor selects the code strategy: "pattern" (default) or "marker".
 	Extractor string `mapstructure:"extractor"`
 	// CodeMarkers are the phrases that precede a code, tried in order (extractor marker).
@@ -227,30 +238,12 @@ type ServiceProcessorConfig struct {
 	StripMIMEHeaders *bool `mapstructure:"strip_mime_headers"`
 }
 
-// ShouldMarkAsRead reports whether a processed email should be flagged as
-// read. Unset (nil) defaults to true, since leaving it unread means the
-// same code gets re-forwarded to Telegram on every poll cycle.
-func (c ServiceProcessorConfig) ShouldMarkAsRead() bool {
-	if c.MarkAsRead == nil {
-		return true
-	}
-	return *c.MarkAsRead
-}
-
 // EffectiveExtractor returns the extractor, ExtractorPattern when unset.
 func (c ServiceProcessorConfig) EffectiveExtractor() string {
 	if c.Extractor == "" {
 		return ExtractorPattern
 	}
 	return c.Extractor
-}
-
-// EffectiveCodePattern returns code_pattern, DefaultCodePattern when unset.
-func (c ServiceProcessorConfig) EffectiveCodePattern() string {
-	if c.CodePattern == "" {
-		return DefaultCodePattern
-	}
-	return c.CodePattern
 }
 
 // EffectiveNotFoundText returns not_found_text, DefaultNotFoundText when unset.
@@ -270,8 +263,7 @@ func (c ServiceProcessorConfig) EffectiveStripMIMEHeaders() bool {
 }
 
 type TelegramConfig struct {
-	BotToken string            `mapstructure:"bot_token"`
-	ChatIDs  map[string]string `mapstructure:"chat_ids"`
+	BotToken string `mapstructure:"bot_token"`
 	// HTTP is shared by the notifications bot and the workflow bot.
 	HTTP TelegramHTTPConfig `mapstructure:"http"`
 }
@@ -292,9 +284,9 @@ type GitHubConfig struct {
 
 // KubernetesConfig holds the settings of the in-cluster Kubernetes client.
 type KubernetesConfig struct {
-	HTTP                    KubernetesHTTPConfig `mapstructure:"http"`
-	AllowedNamespaces       []string             `mapstructure:"allowed_namespaces"`
-	RestartOriginAnnotation string               `mapstructure:"restart_origin_annotation"`
+	HTTP                    ClientHTTPConfig `mapstructure:"http"`
+	AllowedNamespaces       []string         `mapstructure:"allowed_namespaces"`
+	RestartOriginAnnotation string           `mapstructure:"restart_origin_annotation"`
 }
 
 // ReconnectBackoffConfig bounds exponential reconnect delays between watch attempts.
@@ -368,12 +360,6 @@ func (h GitHubHTTPConfig) Settings() httpx.Settings {
 	s.EnvProxy = true
 	s.ForceHTTP2 = true
 	return s
-}
-
-// KubernetesHTTPConfig is the kubernetes.http section. MaxResponseBytes caps every response body the client reads.
-type KubernetesHTTPConfig struct {
-	HTTPConfig       `mapstructure:",squash"`
-	MaxResponseBytes int64 `mapstructure:"max_response_bytes"`
 }
 
 // TelegramHTTPConfig is the telegram.http section: the transport, the long-poll window and the send retry policy.
@@ -527,8 +513,20 @@ type WebhookProcessorConfig struct {
 	Metadata        *MetadataConfig `mapstructure:"metadata"`
 	TelegramChatID  string          `mapstructure:"telegram_chat_id"`
 	TelegramMessage string          `mapstructure:"telegram_message"`
+	// WebhookToken enables constant-time token authentication when non-empty.
+	WebhookToken string `mapstructure:"webhook_token"`
+	// TokenHeader is the header carrying WebhookToken; empty means DefaultWebhookTokenHeader.
+	TokenHeader string `mapstructure:"token_header"`
 	// MaxBodyBytes caps the request body; a larger one gets 413. Zero means DefaultWebhookMaxBodyBytes.
 	MaxBodyBytes int64 `mapstructure:"max_body_bytes"`
+}
+
+// EffectiveTokenHeader returns the token header, DefaultWebhookTokenHeader when unset.
+func (c WebhookProcessorConfig) EffectiveTokenHeader() string {
+	if c.TokenHeader == "" {
+		return DefaultWebhookTokenHeader
+	}
+	return c.TokenHeader
 }
 
 // EffectiveMaxBodyBytes returns the body cap, DefaultWebhookMaxBodyBytes when unset.
@@ -658,13 +656,14 @@ func setHTTPDefaults() {
 	viper.SetDefault(keyServerReadTimeout, defaultServerReadTimeout)
 	viper.SetDefault(keyServerWriteTimeout, defaultServerWriteTimeout)
 	viper.SetDefault(keyServerShutdownTimeout, defaultServerShutdownTimeout)
+	viper.SetDefault(keyEmailTimeout, DefaultEmailTimeout)
 	viper.SetDefault("github.api_url", defaultGitHubAPIURL)
 	viper.SetDefault("github.http.timeout", defaultGitHubTimeout)
 	viper.SetDefault("github.http.dial_timeout", defaultGitHubDialTimeout)
 	viper.SetDefault("github.http.max_response_bytes", httpx.DefaultMaxResponseBytes)
 	viper.SetDefault("kubernetes.http.timeout", defaultKubernetesTimeout)
 	viper.SetDefault("kubernetes.http.dial_timeout", defaultDialTimeout)
-	viper.SetDefault("kubernetes.http.max_response_bytes", httpx.DefaultMaxResponseBytes)
+	viper.SetDefault("kubernetes.http.max_response_bytes", defaultKubernetesMaxResponseBytes)
 	viper.SetDefault("telegram.http.dial_timeout", defaultDialTimeout)
 	viper.SetDefault(keyTelegramPollTimeout, defaultTelegramPollTimeout)
 	viper.SetDefault(keyTelegramExpectContinueTimeout, defaultExpectContinueTimeout)
@@ -683,6 +682,7 @@ func setHTTPDefaults() {
 // without an error, so each of these must be a quoted string with a unit.
 var durationKeys = []string{
 	keyServerReadTimeout, keyServerWriteTimeout, keyServerShutdownTimeout,
+	keyEmailTimeout,
 	"telegram.http.timeout", "telegram.http.dial_timeout", "telegram.http.tls_handshake_timeout",
 	"telegram.http.keep_alive", "telegram.http.idle_conn_timeout", keyTelegramPollTimeout,
 	keyTelegramResponseHeaderTimeout, keyTelegramExpectContinueTimeout,
@@ -1244,6 +1244,9 @@ func validateEmail(e EmailConfig) error {
 	if e.PollingInterval < 0 {
 		return fmt.Errorf("email.polling_interval must not be negative, got %d", e.PollingInterval)
 	}
+	if err := requirePositive(namedDuration{key: keyEmailTimeout, value: e.Timeout}); err != nil {
+		return err
+	}
 	if e.LogPreviewLength < 0 {
 		return fmt.Errorf("email.log_preview_length must not be negative, got %d", e.LogPreviewLength)
 	}
@@ -1264,6 +1267,9 @@ func validateService(service ServiceConfig) error {
 	}
 	switch c.EffectiveExtractor() {
 	case ExtractorPattern:
+		if c.CodePattern == "" {
+			return fmt.Errorf("service %q: extractor %s requires code_pattern", service.Name, ExtractorPattern)
+		}
 	case ExtractorMarker:
 		if len(c.CodeMarkers) == 0 {
 			return fmt.Errorf("service %q: extractor %s requires code_markers", service.Name, ExtractorMarker)
@@ -1293,7 +1299,8 @@ func validateRegexp(service, key, expression string) error {
 	return nil
 }
 
-// validateHooks rejects a negative body cap of a webhook hook. The error names the hook and the key.
+// validateHooks rejects a negative body cap or invalid token header of a webhook hook.
+// Each error names the hook and the key.
 func validateHooks(hooks []WebhookConfig) error {
 	for i := range hooks {
 		hook := &hooks[i]
@@ -1302,6 +1309,9 @@ func validateHooks(hooks []WebhookConfig) error {
 		}
 		if hook.Config.MaxBodyBytes < 0 {
 			return fmt.Errorf("hook.%s.config.max_body_bytes must not be negative, got %d", hook.Name, hook.Config.MaxBodyBytes)
+		}
+		if strings.ContainsAny(hook.Config.TokenHeader, " \t") {
+			return fmt.Errorf("hook.%s.config.token_header must be a header name without spaces", hook.Name)
 		}
 	}
 	return nil

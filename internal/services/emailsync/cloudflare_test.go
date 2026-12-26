@@ -182,12 +182,12 @@ func TestCloudflareClientListDestinationsPartialAndErrors(t *testing.T) {
 			wantErr: "max 100",
 		},
 		{
-			name:     "truncated by maxResponseBytes",
+			name:     "oversized body rejected by maxResponseBytes",
 			maxBytes: 24,
 			handler: func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(`{"success":true,"errors":[],"result":[{"id":"1","email":"a@example.com"}],"result_info":{"page":1,"per_page":50,"count":1,"total_count":1,"total_pages":1}}`))
 			},
-			wantErr: "decode cloudflare destinations",
+			wantErr: "response body too large",
 		},
 	}
 

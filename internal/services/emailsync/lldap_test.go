@@ -157,13 +157,13 @@ func TestLLDAPClientErrors(t *testing.T) {
 			wantErr:     "missing users",
 		},
 		{
-			name:        "graphql truncated by maxResponseBytes",
+			name:        "graphql oversized body rejected by maxResponseBytes",
 			maxBytes:    32,
 			loginStatus: http.StatusOK,
 			loginBody:   `{"token":"tok"}`,
 			gqlStatus:   http.StatusOK,
 			gqlBody:     `{"data":{"users":[{"id":"alice","email":"alice@example.com"}]}}`,
-			wantErr:     "decode lldap graphql response",
+			wantErr:     "response body too large",
 		},
 	}
 

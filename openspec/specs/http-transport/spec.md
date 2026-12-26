@@ -107,7 +107,7 @@ The GitHub client SHALL send its requests to `github.api_url`, default `https://
 - **THEN** startup fails with an error naming `github.api_url`
 
 ### Requirement: Bounded response bodies
-The GitHub and Kubernetes clients SHALL read at most `github.http.max_response_bytes` and `kubernetes.http.max_response_bytes` bytes of any response body, including error bodies and successful JSON bodies. Both default to 1048576 (1 MiB). Config loading MUST fail on a value of zero or less. A Kubernetes watch stream is the only exception: it is read event by event, and each single event line SHALL be capped at `kubernetes.http.max_response_bytes`.
+The outbound HTTP clients SHALL read at most their section's `max_response_bytes` bytes of any response body, error bodies included. The default is 1048576 (1 MiB), and 16777216 (16 MiB) for `kubernetes.http`. Config loading MUST fail on a value of zero or less. A Kubernetes watch stream is read event by event, and each event line SHALL be capped at `kubernetes.http.max_response_bytes`.
 
 #### Scenario: GitHub dispatch answers 200 with an oversized body
 - **WHEN** `github.http.max_response_bytes` is 1024 and GitHub answers 200 with a 2000-byte body
@@ -115,12 +115,23 @@ The GitHub and Kubernetes clients SHALL read at most `github.http.max_response_b
 
 #### Scenario: Kubernetes CronJob response too large
 - **WHEN** `kubernetes.http.max_response_bytes` is 1024 and the CronJob GET answers with a 4096-byte body
-- **THEN** `CreateJobFromCronJob` returns an error wrapping `decode response` and no Job is created
+- **THEN** `CreateJobFromCronJob` returns an error wrapping `response body too large` that names status `200 OK` and limit `1024`, and no Job is created
 
 #### Scenario: Watch event line too large
 - **WHEN** `kubernetes.http.max_response_bytes` is 1024 and a Deployment watch event line is 4096 bytes
 - **THEN** the watch stream ends with an error wrapping `event too large`
 - **AND** the watcher relists and resumes as in the reconnect requirement
+
+### Requirement: Oversized responses are errors
+A response body longer than the limit SHALL be an error wrapping `response body too large` that names the HTTP status and the limit. A body of exactly the limit SHALL succeed. The GitHub dispatch SHALL still decide by the HTTP status, because an accepted run reported as failed would invite a duplicate dispatch.
+
+#### Scenario: Body of exactly the limit
+- **WHEN** the limit is 1024 and the body has 1024 bytes
+- **THEN** the request succeeds
+
+#### Scenario: Body one byte over the limit
+- **WHEN** the limit is 1024 and a 200 answer has 1025 bytes
+- **THEN** the error names `200 OK` and `1024`
 
 ### Requirement: Telegram send entry points
 Every Telegram send (text, HTML and document) SHALL first parse the chat ID as a base-10 int64. If the parse fails, the call SHALL return an error beginning `invalid chat ID` without any request to Telegram. A nil or uninitialized client SHALL return nil without any request.

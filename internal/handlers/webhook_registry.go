@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -26,6 +27,7 @@ type RouteEnv struct {
 	Catalog          *messages.Catalog
 	Location         *time.Location
 	Sender           depreport.ReportSender
+	Deliveries       *sync.WaitGroup
 	Logger           *zap.Logger
 }
 
@@ -63,6 +65,15 @@ func newTorrentRoute(hook config.WebhookConfig, env RouteEnv) (Route, error) {
 	if env.TorrentSender != nil {
 		sender = env.TorrentSender
 	}
+	if hook.Config.WebhookToken == "" {
+		logger := env.Logger
+		if logger == nil {
+			logger = zap.NewNop()
+		}
+		logger.Warn("Webhook has no token configured; requests are unauthenticated",
+			zap.String("name", hook.Name),
+			zap.String("path", hook.Path))
+	}
 	handler := NewWebhookHandler(sender, hook.Config, env.Logger)
 	if m := hook.Config.Metadata; m != nil {
 		provider, err := media.NewProvider(m.Provider, m.BaseURL, m.APIKey, m.Timeout, m.EffectivePosterWidth())
@@ -82,5 +93,6 @@ func newDependencyReportRoute(_ config.WebhookConfig, env RouteEnv) (Route, erro
 		return Route{}, errors.New("dependency_report section is not configured")
 	}
 	handler := NewDependencyReportHandler(*env.DependencyReport, env.Catalog, env.Location, env.Sender, env.Logger)
+	handler.deliveries = env.Deliveries
 	return Route{Path: env.DependencyReport.Path, Handler: handler}, nil
 }

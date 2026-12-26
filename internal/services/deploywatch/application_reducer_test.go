@@ -292,13 +292,58 @@ func TestApplicationRelistSeedPreservesSilence(t *testing.T) {
 	app := makeApplication("argocd", "grafana", "Failed", "2026-12-01T09:00:00Z", "Degraded", "3f9c1ab")
 
 	r := NewApplicationReducer()
-	r.Seed([]kube.Application{app}, now)
+	if msgs := r.Seed([]kube.Application{app}, now); len(msgs) != 0 {
+		t.Fatalf("first Seed() emitted %+v, want nil", msgs)
+	}
 	// Simulate 410 Gone relist with unchanged state.
-	r.Seed([]kube.Application{app}, now.Add(time.Minute))
+	if msgs := r.Seed([]kube.Application{app}, now.Add(time.Minute)); len(msgs) != 0 {
+		t.Fatalf("relist Seed() with unchanged app emitted %+v, want nil", msgs)
+	}
 
 	msgs := r.Apply(Event[kube.Application]{Type: EventModified, Object: app}, now.Add(2*time.Minute))
 	if len(msgs) != 0 {
 		t.Fatalf("after 410 relist with unchanged app, got messages %+v, want none", msgs)
+	}
+}
+
+func TestApplicationReducerRelist(t *testing.T) {
+	const (
+		t1  = "2026-12-01T09:00:00Z"
+		t2  = "2026-12-01T09:10:00Z"
+		rev = "3f9c1ab"
+	)
+	healthy := makeApplication("argocd", "grafana", "Succeeded", t1, "Healthy", rev)
+	degraded := makeApplication("argocd", "grafana", "Succeeded", t1, "Degraded", rev)
+	failedNew := makeApplication("argocd", "grafana", "Failed", t2, "Healthy", rev)
+	unknownBad := makeApplication("argocd", "loki", "Failed", t2, "Degraded", rev)
+
+	tests := []struct {
+		name     string
+		initial  []kube.Application
+		relist   []kube.Application
+		wantKeys []string
+	}{
+		{name: "app degraded in the gap sends once", initial: []kube.Application{healthy}, relist: []kube.Application{degraded}, wantKeys: []string{KeyApplicationDegraded}},
+		{name: "new sync failure in the gap sends once", initial: []kube.Application{healthy}, relist: []kube.Application{failedNew}, wantKeys: []string{KeyApplicationSyncFailed}},
+		{name: "unknown app in relist stays silent", initial: []kube.Application{healthy}, relist: []kube.Application{healthy, unknownBad}},
+		{name: "unchanged app in relist stays silent", initial: []kube.Application{healthy}, relist: []kube.Application{healthy}},
+		{name: "missing app dropped on relist", initial: []kube.Application{degraded}, relist: nil},
+	}
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewApplicationReducer()
+			if msgs := r.Seed(tt.initial, now); len(msgs) != 0 {
+				t.Fatalf("first Seed() emitted %+v, want nil", msgs)
+			}
+			got := r.Seed(tt.relist, now.Add(time.Minute))
+			assertMessageKeys(t, 0, got, tt.wantKeys)
+			if tt.name == "missing app dropped on relist" {
+				after := r.Apply(Event[kube.Application]{Type: EventAdded, Object: degraded}, now.Add(2*time.Minute))
+				assertMessageKeys(t, 1, after, []string{KeyApplicationDegraded})
+			}
+		})
 	}
 }
 

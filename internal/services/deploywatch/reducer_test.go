@@ -28,6 +28,7 @@ func makeDeployment(ns, name string, gen, obsGen int64, replicas, updated, ready
 		Generation:         gen,
 		ObservedGeneration: obsGen,
 		Replicas:           replicas,
+		StatusReplicas:     replicas,
 		UpdatedReplicas:    updated,
 		ReadyReplicas:      ready,
 		AvailableReplicas:  available,
@@ -688,5 +689,147 @@ func TestHelmChecksumTemplateLine(t *testing.T) {
 	}
 	if len(messenger.sent) != 1 || !strings.Contains(messenger.sent[0].text, "🧩 Pod template changed") {
 		t.Errorf("rendered message = %+v, want 🧩 Pod template changed", messenger.sent)
+	}
+}
+
+func TestSurgeNotCompleteThenFails(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	gen1 := makeDeployment("internal-apps", "hub", 1, 1, 1, 1, 1, 1, "1", []string{"app:v1"})
+	r.Seed([]kube.Deployment{gen1}, t0.Add(-time.Minute))
+
+	surge := makeDeployment("internal-apps", "hub", 2, 2, 1, 1, 1, 1, "2", []string{"app:v2"})
+	surge.StatusReplicas = 2
+	failed := makeDeployment("internal-apps", "hub", 2, 2, 1, 1, 0, 0, "2", []string{"app:v2"},
+		kube.DeploymentCondition{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded"})
+
+	steps := []reducerStep{
+		{at: t0, kind: "apply", ev: Event[kube.Deployment]{Type: EventModified, Object: surge}},
+		{at: t0.Add(10 * time.Second), kind: "sweep", wantKeys: []string{KeyWatchStarted}, wantRev: "2"},
+		{at: t0.Add(5 * time.Minute), kind: "apply", ev: Event[kube.Deployment]{Type: EventModified, Object: failed}, wantKeys: []string{KeyWatchFailed}, wantRev: "2"},
+	}
+	runReducerSteps(t, r, steps)
+}
+
+func TestStaleProgressDeadlineCondition(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	staleCond := kube.DeploymentCondition{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded"}
+	gen1Failed := makeDeployment("internal-apps", "hub", 1, 1, 1, 1, 0, 0, "1", []string{"app:v1"}, staleCond)
+	gen2Stale := makeDeployment("internal-apps", "hub", 2, 1, 1, 1, 0, 0, "2", []string{"app:v2"}, staleCond)
+	gen2Healthy := makeDeployment("internal-apps", "hub", 2, 2, 1, 1, 1, 1, "2", []string{"app:v2"})
+
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	r.Seed([]kube.Deployment{gen1Failed}, t0.Add(-time.Minute))
+
+	steps := []reducerStep{
+		{at: t0, kind: "apply", ev: Event[kube.Deployment]{Type: EventModified, Object: gen2Stale}},
+		{at: t0.Add(30 * time.Second), kind: "apply", ev: Event[kube.Deployment]{Type: EventModified, Object: gen2Healthy}, wantKeys: []string{KeyWatchCompleted}, wantRev: "2"},
+	}
+	runReducerSteps(t, r, steps)
+}
+
+type deploymentRelistCase struct {
+	name         string
+	initialSeed  []kube.Deployment
+	beforeRelist []Event[kube.Deployment]
+	relistSeed   []kube.Deployment
+	wantKeys     []string
+	wantDuration string
+}
+
+func TestDeploymentReducerRelist(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	failCond := kube.DeploymentCondition{Type: "Progressing", Status: "False", Reason: "ProgressDeadlineExceeded"}
+
+	stable7 := makeDeployment("internal-apps", "hub", 7, 7, 1, 1, 1, 1, "7", []string{"app:v1"})
+	inFlight8 := makeDeployment("internal-apps", "hub", 8, 7, 1, 0, 0, 0, "8", []string{"app:v2"})
+	done8 := makeDeployment("internal-apps", "hub", 8, 8, 1, 1, 1, 1, "8", []string{"app:v2"})
+	failed8 := makeDeployment("internal-apps", "hub", 8, 8, 1, 1, 0, 0, "8", []string{"app:v2"}, failCond)
+	unknown9 := makeDeployment("internal-apps", "new-app", 9, 9, 1, 1, 1, 1, "9", []string{"new:v1"})
+
+	tests := []deploymentRelistCase{
+		{
+			name:         "rollout completed in the gap",
+			initialSeed:  []kube.Deployment{stable7},
+			beforeRelist: []Event[kube.Deployment]{{Type: EventModified, Object: inFlight8}},
+			relistSeed:   []kube.Deployment{done8},
+			wantKeys:     []string{KeyWatchCompleted},
+			wantDuration: "30s",
+		},
+		{
+			name:         "rollout failed in the gap",
+			initialSeed:  []kube.Deployment{stable7},
+			beforeRelist: []Event[kube.Deployment]{{Type: EventModified, Object: inFlight8}},
+			relistSeed:   []kube.Deployment{failed8},
+			wantKeys:     []string{KeyWatchFailed},
+			wantDuration: "30s",
+		},
+		{
+			name:         "new generation completed in the gap omits duration",
+			initialSeed:  []kube.Deployment{stable7},
+			relistSeed:   []kube.Deployment{done8},
+			wantKeys:     []string{KeyWatchCompleted},
+			wantDuration: "",
+		},
+		{
+			name:        "new generation still in flight in the gap omits duration when completed later",
+			initialSeed: []kube.Deployment{stable7},
+			relistSeed:  []kube.Deployment{inFlight8},
+		},
+		{
+			name:        "unknown deployment in relist is recorded silently",
+			initialSeed: []kube.Deployment{stable7},
+			relistSeed:  []kube.Deployment{stable7, unknown9},
+		},
+		{
+			name:        "unchanged deployment in relist stays silent",
+			initialSeed: []kube.Deployment{stable7},
+			relistSeed:  []kube.Deployment{stable7},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runDeploymentRelistCase(t, t0, tt)
+		})
+	}
+}
+
+func runDeploymentRelistCase(t *testing.T, t0 time.Time, tt deploymentRelistCase) {
+	t.Helper()
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	if msgs := r.Seed(tt.initialSeed, t0.Add(-time.Minute)); len(msgs) != 0 {
+		t.Fatalf("first Seed() emitted %+v, want nil", msgs)
+	}
+	for _, ev := range tt.beforeRelist {
+		r.Apply(ev, t0)
+	}
+	got := r.Seed(tt.relistSeed, t0.Add(30*time.Second))
+	assertMessageKeys(t, 0, got, tt.wantKeys)
+	if len(got) == 1 && got[0].Vars["duration"] != tt.wantDuration {
+		t.Errorf("duration = %q, want %q", got[0].Vars["duration"], tt.wantDuration)
+	}
+	if tt.name == "new generation still in flight in the gap omits duration when completed later" {
+		done := tt.relistSeed[0]
+		done.ObservedGeneration = done.Generation
+		done.StatusReplicas, done.UpdatedReplicas, done.ReadyReplicas, done.AvailableReplicas = done.Replicas, done.Replicas, done.Replicas, done.Replicas
+		later := r.Apply(Event[kube.Deployment]{Type: EventModified, Object: done}, t0.Add(time.Minute))
+		assertMessageKeys(t, 1, later, []string{KeyWatchCompleted})
+		if later[0].Vars["duration"] != "" {
+			t.Errorf("later duration = %q, want empty", later[0].Vars["duration"])
+		}
+	}
+}
+
+func TestDeploymentReducerRelistDropsMissing(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	r := NewDeploymentReducer(DeploymentReducerConfig{Debounce: 10 * time.Second, RolloutTimeout: 10 * time.Minute})
+	inFlight := makeDeployment("internal-apps", "hub", 8, 7, 1, 0, 0, 0, "8", []string{"app:v1"})
+	r.Seed([]kube.Deployment{inFlight}, t0)
+	if msgs := r.Seed(nil, t0.Add(time.Minute)); len(msgs) != 0 {
+		t.Fatalf("relist Seed(nil) emitted %+v, want nil", msgs)
+	}
+	if msgs := r.Sweep(t0.Add(20 * time.Minute)); len(msgs) != 0 {
+		t.Fatalf("Sweep() after missing deployment emitted %+v, want nil", msgs)
 	}
 }

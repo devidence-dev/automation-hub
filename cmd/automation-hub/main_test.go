@@ -304,7 +304,7 @@ func TestNewHTTPServerUsesConfiguredTimeouts(t *testing.T) {
 		WriteTimeout:    9 * time.Second,
 		ShutdownTimeout: 11 * time.Second,
 	}}
-	srv := newHTTPServer(cfg, nil, zap.NewNop())
+	srv := newHTTPServer(cfg, nil, nil, zap.NewNop())
 	if srv.ReadTimeout != 7*time.Second || srv.WriteTimeout != 9*time.Second {
 		t.Errorf("timeouts = read %s, write %s; want 7s and 9s", srv.ReadTimeout, srv.WriteTimeout)
 	}
@@ -555,6 +555,7 @@ func TestSetupDeploymentWatch(t *testing.T) {
 			Generation:         7,
 			ObservedGeneration: 7,
 			Replicas:           1,
+			StatusReplicas:     1,
 			UpdatedReplicas:    1,
 			ReadyReplicas:      1,
 			AvailableReplicas:  1,
@@ -572,6 +573,7 @@ func TestSetupDeploymentWatch(t *testing.T) {
 				Generation:         2,
 				ObservedGeneration: 2,
 				Replicas:           1,
+				StatusReplicas:     1,
 				UpdatedReplicas:    1,
 				ReadyReplicas:      1,
 				AvailableReplicas:  1,
@@ -588,6 +590,7 @@ func TestSetupDeploymentWatch(t *testing.T) {
 				Generation:         8,
 				ObservedGeneration: 8,
 				Replicas:           1,
+				StatusReplicas:     1,
 				UpdatedReplicas:    1,
 				ReadyReplicas:      1,
 				AvailableReplicas:  1,
@@ -606,6 +609,7 @@ func TestSetupDeploymentWatch(t *testing.T) {
 				Generation:         8,
 				ObservedGeneration: 8,
 				Replicas:           1,
+				StatusReplicas:     1,
 				UpdatedReplicas:    1,
 				ReadyReplicas:      1,
 				AvailableReplicas:  1,
@@ -1024,4 +1028,57 @@ func assertDeploymentNotifierSelection(
 	if len(pub.texts) != wantSends || pub.edits != wantEdits {
 		t.Errorf("sends=%d edits=%d, want sends=%d edits=%d", len(pub.texts), pub.edits, wantSends, wantEdits)
 	}
+}
+
+func TestShutdownServerWaitsForDeliveries(t *testing.T) {
+	t.Run("waits until slow delivery finishes", func(t *testing.T) {
+		var wg sync.WaitGroup
+		var finished atomic.Bool
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(80 * time.Millisecond)
+			finished.Store(true)
+		}()
+
+		core, logs := observer.New(zap.WarnLevel)
+		srv := &http.Server{Handler: http.NewServeMux(), ReadHeaderTimeout: time.Second}
+		shutdownServer(srv, nil, &wg, time.Second, zap.New(core))
+
+		if !finished.Load() {
+			t.Error("shutdownServer returned before slow delivery finished")
+		}
+		if logs.Len() != 0 {
+			t.Errorf("unexpected warnings: %v", logs.All())
+		}
+	})
+
+	t.Run("stops waiting at timeout and warns", func(t *testing.T) {
+		var wg sync.WaitGroup
+		release := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-release
+		}()
+		defer close(release)
+
+		core, logs := observer.New(zap.WarnLevel)
+		srv := &http.Server{Handler: http.NewServeMux(), ReadHeaderTimeout: time.Second}
+		start := time.Now()
+		shutdownServer(srv, nil, &wg, 50*time.Millisecond, zap.New(core))
+		elapsed := time.Since(start)
+
+		if elapsed >= 500*time.Millisecond {
+			t.Errorf("shutdownServer waited %s, want it to stop near 50ms timeout", elapsed)
+		}
+		if logs.FilterMessage("Timed out waiting for pending deliveries").Len() != 1 {
+			t.Errorf("warnings = %v, want one timeout warning", logs.All())
+		}
+	})
+
+	t.Run("nil waitgroup is safe", func(t *testing.T) {
+		srv := &http.Server{Handler: http.NewServeMux(), ReadHeaderTimeout: time.Second}
+		shutdownServer(srv, nil, nil, time.Second, zap.NewNop())
+	})
 }

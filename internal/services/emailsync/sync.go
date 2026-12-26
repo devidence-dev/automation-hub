@@ -3,11 +3,13 @@ package emailsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"html"
 	"net/mail"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
@@ -15,12 +17,8 @@ import (
 	"automation-hub/internal/messages"
 )
 
-const (
-	// DefaultDestinationLimit is Cloudflare's documented Email Routing destination address limit per account.
-	DefaultDestinationLimit = 200
-	// telegramMaxMessageRunes is Telegram's Bot API text message limit.
-	telegramMaxMessageRunes = 4096
-)
+// telegramMaxMessageRunes is Telegram's Bot API text message limit.
+const telegramMaxMessageRunes = 4096
 
 // UserLister reads users from lldap.
 type UserLister interface {
@@ -66,16 +64,14 @@ type Syncer struct {
 	excluded      map[string]struct{}
 	warnThreshold int
 	limit         int
+	mu            sync.Mutex
+	lastFailure   string
 }
 
 // NewSyncer builds a Syncer from its dependencies and configuration.
 func NewSyncer(lldap UserLister, cloudflare DestinationClient, notifier Notifier, catalog *messages.Catalog, cfg SyncerConfig, logger *zap.Logger) *Syncer {
 	if logger == nil {
 		logger = zap.NewNop()
-	}
-	limit := cfg.Limit
-	if limit <= 0 {
-		limit = DefaultDestinationLimit
 	}
 	excluded := make(map[string]struct{}, len(cfg.ExcludeUsers))
 	for _, u := range cfg.ExcludeUsers {
@@ -92,7 +88,7 @@ func NewSyncer(lldap UserLister, cloudflare DestinationClient, notifier Notifier
 		chatID:        cfg.TelegramChatID,
 		excluded:      excluded,
 		warnThreshold: cfg.WarnThreshold,
-		limit:         limit,
+		limit:         cfg.Limit,
 	}
 }
 
@@ -120,6 +116,7 @@ func (s *Syncer) Run(ctx context.Context) (Result, error) {
 
 	missing := s.findMissing(users, destinations)
 	if len(missing) == 0 {
+		s.resetLastFailure()
 		s.logger.Info("Email routing sync complete with no changes",
 			zap.Int("users", len(users)),
 			zap.Int("destinations", len(destinations)))
@@ -176,11 +173,13 @@ func (s *Syncer) candidateEmail(u User) (string, bool) {
 
 func (s *Syncer) createMissing(ctx context.Context, missing []string, existingCount int) (Result, error) {
 	var created []string
+	var failed []string
 	var errs []error
 
 	for _, email := range missing {
 		if err := s.cloudflare.CreateDestination(ctx, email); err != nil {
 			s.logger.Error("Failed to create Cloudflare destination address", zap.String("email", email), zap.Error(err))
+			failed = append(failed, email)
 			errs = append(errs, err)
 			continue
 		}
@@ -209,9 +208,10 @@ func (s *Syncer) createMissing(ctx context.Context, missing []string, existingCo
 			zap.Int("total", totalAfter))
 	}
 	if len(errs) > 0 {
-		s.notifyFailure("cloudflare create")
+		s.notifyCreateFailure(failed)
 		return res, errors.Join(errs...)
 	}
+	s.resetLastFailure()
 	return res, nil
 }
 
@@ -228,23 +228,94 @@ func (s *Syncer) notifyFailure(stage string) {
 	if s.catalog == nil {
 		return
 	}
-	msg, err := s.catalog.Render("email_routing_sync.failed", map[string]string{
-		"stage": html.EscapeString(stage),
-	})
+	msg, err := s.renderFailure(stage)
 	if err != nil {
 		s.logger.Error("Failed to render email routing sync failure message", zap.Error(err))
 		return
 	}
-	s.sendHTML(msg)
+	s.deliverFailure(msg)
 }
 
-func (s *Syncer) sendHTML(msg string) {
-	if s.notifier == nil || s.chatID == "" {
+func (s *Syncer) notifyCreateFailure(failed []string) {
+	if s.catalog == nil {
 		return
+	}
+	msg, err := s.formatCreateFailureMessage(failed)
+	if err != nil {
+		s.logger.Error("Failed to render email routing sync failure message", zap.Error(err))
+		return
+	}
+	s.deliverFailure(msg)
+}
+
+func (s *Syncer) renderFailure(stage string) (string, error) {
+	return s.catalog.Render("email_routing_sync.failed", map[string]string{
+		"stage": html.EscapeString(stage),
+	})
+}
+
+func (s *Syncer) formatCreateFailureMessage(failed []string) (string, error) {
+	const prefix = "cloudflare create"
+	if len(failed) == 0 {
+		return s.renderFailure(prefix)
+	}
+	full, err := s.renderFailure(prefix + ": " + strings.Join(failed, ", "))
+	if err != nil {
+		return "", err
+	}
+	if utf8.RuneCountInString(full) <= telegramMaxMessageRunes {
+		return full, nil
+	}
+	return s.fitFailureMessage(prefix, failed)
+}
+
+func (s *Syncer) fitFailureMessage(prefix string, failed []string) (string, error) {
+	for keep := len(failed) - 1; keep >= 0; keep-- {
+		stage := formatTruncatedFailureStage(prefix, failed[:keep], len(failed)-keep)
+		candidate, err := s.renderFailure(stage)
+		if err != nil {
+			return "", err
+		}
+		if utf8.RuneCountInString(candidate) <= telegramMaxMessageRunes {
+			return candidate, nil
+		}
+	}
+	return s.renderFailure(prefix)
+}
+
+func formatTruncatedFailureStage(prefix string, kept []string, dropped int) string {
+	if len(kept) == 0 {
+		return fmt.Sprintf("%s: … and %d more", prefix, dropped)
+	}
+	return fmt.Sprintf("%s: %s, … and %d more", prefix, strings.Join(kept, ", "), dropped)
+}
+
+func (s *Syncer) resetLastFailure() {
+	s.mu.Lock()
+	s.lastFailure = ""
+	s.mu.Unlock()
+}
+
+func (s *Syncer) deliverFailure(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastFailure == msg {
+		return
+	}
+	if s.sendHTML(msg) {
+		s.lastFailure = msg
+	}
+}
+
+func (s *Syncer) sendHTML(msg string) bool {
+	if s.notifier == nil || s.chatID == "" {
+		return false
 	}
 	if err := s.notifier.SendHTML(s.chatID, msg); err != nil {
 		s.logger.Error("Failed to send email routing sync Telegram notification", zap.Error(err))
+		return false
 	}
+	return true
 }
 
 func (s *Syncer) formatCreatedMessage(created []string, totalAfter int, limitWarn bool) (string, error) {

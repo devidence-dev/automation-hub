@@ -485,3 +485,46 @@ func TestDependencyReportHandlerTelegramFailureDoesNotPanicOrBlock(t *testing.T)
 	}
 	sender.waitForCalls(t, 1) // the failed send was attempted and only logged
 }
+
+func TestDependencyReportRouteTracksDeliveries(t *testing.T) {
+	gate := make(chan struct{})
+	sender := &gatedSender{fakeSender: &fakeSender{}, gate: gate}
+	var wg sync.WaitGroup
+	cfg := testReportConfig()
+	route, err := newDependencyReportRoute(config.WebhookConfig{}, RouteEnv{
+		DependencyReport: &cfg,
+		Catalog:          loadCatalog(t),
+		Location:         fixedClock.Location(),
+		Sender:           sender,
+		Deliveries:       &wg,
+		Logger:           zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatalf("newDependencyReportRoute() error = %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	route.Handler.ServeHTTP(rec, validReport(t).build(t))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("WaitGroup finished before gated delivery completed")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitGroup did not finish after delivery completed")
+	}
+}

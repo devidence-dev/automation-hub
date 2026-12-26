@@ -187,3 +187,37 @@ func TestManagerSenders(t *testing.T) {
 		t.Errorf("Senders() = %q, want [a@example.com b@example.com]", got)
 	}
 }
+
+func TestManagerMatches(t *testing.T) {
+	mgr := &Manager{
+		processors: []models.EmailProcessor{
+			&fakeProcessor{match: false},
+			&fakeProcessor{match: true},
+		},
+		logger: zap.NewNop(),
+	}
+	if !mgr.Matches(models.Email{Subject: "match"}) {
+		t.Error("Matches() = false, want true")
+	}
+	unmatched := &Manager{
+		processors: []models.EmailProcessor{&fakeProcessor{match: false}},
+		logger:     zap.NewNop(),
+	}
+	if unmatched.Matches(models.Email{Subject: "no"}) {
+		t.Error("Matches() = true, want false")
+	}
+}
+
+func TestManagerDispatch_UnmatchedDoesNotLogInfo(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	mgr := &Manager{
+		processors: []models.EmailProcessor{&fakeProcessor{match: false}},
+		logger:     zap.New(core),
+	}
+	if proc, err := mgr.Dispatch(models.Email{Subject: "noise"}); proc != nil || err != nil {
+		t.Fatalf("Dispatch() = (%v, %v), want (nil, nil)", proc, err)
+	}
+	if entries := logs.All(); len(entries) != 0 {
+		t.Errorf("got %d Info logs for unmatched email, want 0: %+v", len(entries), entries)
+	}
+}

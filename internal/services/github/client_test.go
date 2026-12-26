@@ -16,6 +16,18 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+// defaultTestTimeout is the request timeout of the NewClientWithBaseURL fallback client, the 30s
+// of the default transport this client used before. Production clients take github.http.timeout.
+const defaultTestTimeout = 30 * time.Second
+
+// NewClientWithBaseURL lets tests point the client at an httptest.Server.
+func NewClientWithBaseURL(token, baseURL string, httpClient *http.Client, logger *zap.Logger) *Client {
+	if httpClient == nil {
+		httpClient = httpx.NewClient(httpx.Settings{Timeout: defaultTestTimeout})
+	}
+	return newClient(token, httpClient, baseURL, httpx.DefaultMaxResponseBytes, logger)
+}
+
 type failingRoundTripper struct{}
 
 func (failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {

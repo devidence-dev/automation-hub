@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,7 +43,18 @@ func NewWebhookHandler(sender messageSender, hook config.WebhookProcessorConfig,
 	}
 }
 
+// validToken reports whether the request header carries expected, compared in constant time.
+func validToken(r *http.Request, header, expected string) bool {
+	got := []byte(r.Header.Get(header))
+	return subtle.ConstantTimeCompare(got, []byte(expected)) == 1
+}
+
 func (h *WebhookHandler) HandleTorrentComplete(w http.ResponseWriter, r *http.Request) {
+	if h.hook.WebhookToken != "" && !validToken(r, h.hook.EffectiveTokenHeader(), h.hook.WebhookToken) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	var notification models.TorrentNotification
 
 	// Read the body up to the hook's cap first, so a body over the cap is rejected whole, even when its JSON is valid.

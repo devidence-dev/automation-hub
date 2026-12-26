@@ -41,7 +41,8 @@ type applicationState struct {
 // ApplicationReducer is a pure state machine that tracks ArgoCD Application sync failures
 // and Degraded health transitions without emitting recovery messages.
 type ApplicationReducer struct {
-	state map[applicationKey]*applicationState
+	seeded bool
+	state  map[applicationKey]*applicationState
 }
 
 // NewApplicationReducer builds an empty ApplicationReducer.
@@ -51,19 +52,30 @@ func NewApplicationReducer() *ApplicationReducer {
 	}
 }
 
-// Seed records initial or relisted Application state silently without emitting any messages.
-// An Application already failed or Degraded at seed time is remembered so repeated events stay silent,
-// while recovery followed by a new failure or re-entry into Degraded notifies once.
-func (r *ApplicationReducer) Seed(items []kube.Application, _ time.Time) {
+// Seed records initial or relisted Application state. The first seed stays silent for everything.
+// On a later seed (relist after 410), already-known Applications go through the same transition
+// logic as a watch event and return their messages, unknown Applications are recorded silently,
+// and missing Applications are dropped.
+func (r *ApplicationReducer) Seed(items []kube.Application, _ time.Time) []Message {
+	firstSeed := !r.seeded
+	r.seeded = true
 	next := make(map[applicationKey]*applicationState, len(items))
+	var msgs []Message
 	for _, app := range items {
 		key := applicationKey{namespace: app.Namespace, name: app.Name}
-		next[key] = r.seedApplicationState(key, app)
+		prev, exists := r.state[key]
+		if firstSeed || !exists {
+			next[key] = seedApplicationState(app)
+			continue
+		}
+		msgs = append(msgs, applyApplicationState(prev, app)...)
+		next[key] = prev
 	}
 	r.state = next
+	return msgs
 }
 
-func (r *ApplicationReducer) seedApplicationState(key applicationKey, app kube.Application) *applicationState {
+func seedApplicationState(app kube.Application) *applicationState {
 	st := &applicationState{
 		degraded: app.HealthStatus == healthStatusDegraded,
 	}
@@ -72,10 +84,6 @@ func (r *ApplicationReducer) seedApplicationState(key applicationKey, app kube.A
 			startedAt: app.OperationStartedAt,
 			phase:     app.OperationPhase,
 		}
-		return st
-	}
-	if prev, ok := r.state[key]; ok {
-		st.lastFailed = prev.lastFailed
 	}
 	return st
 }
@@ -98,7 +106,10 @@ func (r *ApplicationReducer) Apply(ev Event[kube.Application], _ time.Time) []Me
 		st = &applicationState{}
 		r.state[key] = st
 	}
+	return applyApplicationState(st, app)
+}
 
+func applyApplicationState(st *applicationState, app kube.Application) []Message {
 	var msgs []Message
 	if msg, ok := checkSyncFailed(st, app); ok {
 		msgs = append(msgs, msg)

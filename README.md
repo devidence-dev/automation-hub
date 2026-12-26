@@ -137,7 +137,7 @@ Each command has its own `allowed_chat_ids`; requests from other chats are rejec
 
 Production runs on a single-node k3s cluster. `.github/workflows/deploy.yml` is started by hand (`workflow_dispatch`) with `bump` (`patch`, `minor`, `major` or `rebuild`), an optional `custom_tag` and `prerelease`:
 
-1. `deploy.yml` reads `.go-version` into the `GO_VERSION` build argument and calls `devidence-dev/workflows/.github/workflows/cd-build-deploy-semver.yml@v1`.
+1. `deploy.yml` reads `.go-version` into the `GO_VERSION` build argument and calls `devidence-dev/workflows/.github/workflows/cd-build-deploy-semver.yml@v2`.
 2. The shared workflow calculates the SemVer tag, builds `deployments/docker/Dockerfile` and pushes `ghcr.io/devidence-dev/automation-hub` to GHCR.
 3. Its `deploy` job runs under `environment: production` and bumps the tag and digest in `kubernetes/internal-apps/automation-hub/values.yaml` in the homelab repo. ArgoCD then syncs the Deployment.
 
@@ -286,7 +286,7 @@ github:
     max_response_bytes: 1048576  # 1 MiB cap on every response body read
 kubernetes:
   http:                      # same keys as github.http; timeout defaults to 15s, dial_timeout to 10s
-    max_response_bytes: 1048576
+    max_response_bytes: 16777216  # 16 MiB cap on every response body read
 telegram:
   http:                      # same transport keys; timeout defaults to poll_timeout + 10s
     poll_timeout: "30s"      # long-poll window sent to Telegram
@@ -393,7 +393,19 @@ Configure qBittorrent to send webhooks on completion. The webhook supports **cus
 ```bash
 curl -X POST http://your-server:8080/webhook/qbittorrent \
   -H "Content-Type: application/json" \
+  -H "X-Webhook-Token: YOUR_WEBHOOK_TOKEN" \
   -d '{"torrent_name":"%N","save_path":"%F"}'
+```
+
+**🔐 Authentication:** set `webhook_token` (under the hook's `config`) to require a matching header on every request, compared in constant time. The header name comes from `token_header` (default `X-Webhook-Token`; spaces fail startup). A missing or wrong token gets `401` and no Telegram message. Leaving `webhook_token` unset keeps the route open and logs one warning at registration.
+
+```yaml
+hook:
+  - name: "qbittorrent"
+    config:
+      telegram_chat_id: "YOUR_CHAT_ID"
+      webhook_token: "YOUR_WEBHOOK_TOKEN"  # optional
+      token_header: "X-Webhook-Token"      # optional
 ```
 
 **📝 Custom Message Configuration:**
@@ -486,7 +498,6 @@ email:
         telegram_chat_id: "YOUR_CHAT_ID"
         telegram_message: "🐙 GitHub Code: ```%s```"
         code_pattern: "\\b\\d{6}\\b"  # Custom regex for 6-digit codes
-        mark_as_read: true  # Optional: mark the email as read after processing (default: true)
 ```
 
 **That's it!** The system will automatically:
@@ -494,24 +505,25 @@ email:
 - ✅ Match subject patterns
 - ✅ Extract codes using the pattern
 - ✅ Send formatted Telegram notifications
-- ✅ Mark the email as read (unless `mark_as_read: false`), so it isn't re-forwarded on the next poll
+- ✅ Mark the email as read after successful processing, so it isn't re-forwarded on the next poll
 
 ### 🔎 Email extraction settings
 
-Each service's behavior comes from its keys, not from its name. All keys are optional:
+Each service's behavior comes from its keys, not from its name:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `extractor` | `pattern` | `pattern` takes the first match of `code_pattern`; `marker` finds the code after one of `code_markers` |
 | `code_markers` | none | Phrases that precede the code, tried in order and case-insensitively (required by `marker`) |
 | `code_candidates` | none | Regexes tried on the text after the marker, in order; the first capture group is the code |
-| `code_pattern` | `\b[a-zA-Z0-9]{4,8}\b` | The code pattern; with `marker` it is the fallback after the candidates, and absent means no fallback |
+| `code_pattern` | none (required for `pattern`) | The code pattern; required when `extractor` is `pattern`; with `marker` it is an optional fallback after the candidates |
 | `strip_mime_headers` | `true` | Removes the header block before extraction; set `false` when the code is in the headers |
 | `not_found_text` | `Not found` | Sent in place of the code when none is found |
 | `log_preview_length` (under `email:`) | `200` | Characters of the searched text shown in not-found warnings; zero or absent means `200`, a negative value stops startup |
 | `polling_interval` (under `email:`) | `60` | Seconds between mailbox polls |
+| `timeout` (under `email:`) | `"30s"` | IMAP dial and per-command timeout duration string; must be positive |
 
-`email_from` is the one required key: every service needs a non-empty value, because an empty one would match every sender. An empty or missing `email_from`, an invalid regex, an unknown `extractor`, or `marker` without `code_markers` stops startup, and the error names the service.
+`email_from` is required for every service (an empty one would match every sender), and `code_pattern` is required when `extractor` is `pattern`. A missing `email_from`, a missing `code_pattern` for `pattern`, an invalid regex, an unknown `extractor`, or `marker` without `code_markers` stops startup, and the error names the service.
 
 ---
 
@@ -532,6 +544,7 @@ Each service's behavior comes from its keys, not from its name. All keys are opt
    ```bash
    curl -X POST http://localhost:8080/webhook/qbittorrent \
      -H "Content-Type: application/json" \
+     -H "X-Webhook-Token: YOUR_WEBHOOK_TOKEN" \
      -d '{"torrent_name":"%N","save_path":"%F"}'
    ```
 
@@ -613,6 +626,7 @@ curl https://api.telegram.org/bot<BOT_TOKEN>/getUpdates
   ```bash
   curl -X POST http://localhost:8080/webhook/qbittorrent \
     -H "Content-Type: application/json" \
+    -H "X-Webhook-Token: YOUR_WEBHOOK_TOKEN" \
     -d '{"torrent_name":"Test Movie","save_path":"/downloads/movies/"}'
   ```
 </details>

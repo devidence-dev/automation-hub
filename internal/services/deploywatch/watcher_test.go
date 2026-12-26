@@ -106,6 +106,7 @@ func stableDeployment(ns, name string, gen int64) kube.Deployment {
 		Generation:         gen,
 		ObservedGeneration: gen,
 		Replicas:           2,
+		StatusReplicas:     2,
 		UpdatedReplicas:    2,
 		ReadyReplicas:      2,
 		AvailableReplicas:  2,
@@ -197,6 +198,27 @@ func TestWatcherLoop(t *testing.T) {
 			wantListCalls:  2,
 			wantWatchRVs:   []string{"99120", "105000"},
 			wantMsgKeys:    nil,
+			wantLogMessage: "Watch resource version expired; relisting",
+		},
+		{
+			name: "410 relist dispatches messages returned by reducer",
+			lists: []listStep{
+				{
+					items: []kube.Deployment{stableDeployment("internal-apps", "automation-hub", 7)},
+					rv:    "99120",
+				},
+				{
+					items: []kube.Deployment{stableDeployment("internal-apps", "automation-hub", 8)},
+					rv:    "105000",
+				},
+			},
+			watches: []watchStep{
+				{err: ErrResourceVersionGone},
+				{cancel: true},
+			},
+			wantListCalls:  2,
+			wantWatchRVs:   []string{"99120", "105000"},
+			wantMsgKeys:    []string{KeyWatchCompleted},
 			wantLogMessage: "Watch resource version expired; relisting",
 		},
 		{

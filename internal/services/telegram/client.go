@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -44,10 +46,46 @@ func NewClient(cfg Config) *Client {
 	return newClient(cfg, httpx.NewClient(cfg.HTTP), telegramAPIEndpoint, time.Sleep)
 }
 
+// redactingHTTPClient wraps a tgbotapi.HTTPClient so transport errors never include the request URL,
+// which contains the bot token.
+type redactingHTTPClient struct {
+	next tgbotapi.HTTPClient
+}
+
+func (c redactingHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.next.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+	return nil, stripURLError(err)
+}
+
+// stripURLError replaces a *url.Error chain with an error wrapping only its inner cause so callers
+// still match context errors and retry logic still treats the failure as retryable.
+func stripURLError(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	inner := urlErr.Err
+	for errors.As(inner, &urlErr) {
+		inner = urlErr.Err
+	}
+	if inner == nil {
+		return errors.New("telegram request failed")
+	}
+	return fmt.Errorf("telegram request failed: %w", inner)
+}
+
+// EscapeMarkdown escapes text for Telegram's legacy Markdown parse mode.
+func EscapeMarkdown(text string) string {
+	return tgbotapi.EscapeText(tgbotapi.ModeMarkdown, text)
+}
+
 // newClient builds a client that talks to apiEndpoint through httpClient and waits between
 // retries with sleep.
 func newClient(cfg Config, httpClient tgbotapi.HTTPClient, apiEndpoint string, sleep func(time.Duration)) *Client {
-	bot, err := tgbotapi.NewBotAPIWithClient(cfg.Token, apiEndpoint, httpClient)
+	bot, err := tgbotapi.NewBotAPIWithClient(cfg.Token, apiEndpoint, redactingHTTPClient{next: httpClient})
 	if err != nil {
 		cfg.Logger.Fatal("Failed to create Telegram bot", zap.Error(err))
 	}

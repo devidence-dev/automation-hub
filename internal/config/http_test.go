@@ -260,8 +260,11 @@ func TestMaxResponseBytesValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.GitHub.HTTP.MaxResponseBytes != httpx.DefaultMaxResponseBytes || cfg.Kubernetes.HTTP.MaxResponseBytes != httpx.DefaultMaxResponseBytes {
-		t.Errorf("max_response_bytes = %d, %d; want %d", cfg.GitHub.HTTP.MaxResponseBytes, cfg.Kubernetes.HTTP.MaxResponseBytes, httpx.DefaultMaxResponseBytes)
+	if cfg.GitHub.HTTP.MaxResponseBytes != httpx.DefaultMaxResponseBytes {
+		t.Errorf("github max_response_bytes = %d, want %d", cfg.GitHub.HTTP.MaxResponseBytes, httpx.DefaultMaxResponseBytes)
+	}
+	if cfg.Kubernetes.HTTP.MaxResponseBytes != defaultKubernetesMaxResponseBytes {
+		t.Errorf("kubernetes max_response_bytes = %d, want %d", cfg.Kubernetes.HTTP.MaxResponseBytes, defaultKubernetesMaxResponseBytes)
 	}
 
 	tests := []struct {

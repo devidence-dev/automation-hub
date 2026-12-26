@@ -101,7 +101,7 @@ The Application watch SHALL use the reconnect, `410 Gone` relist, backoff and fa
 
 #### Scenario: Expired resource version
 - **WHEN** the Application watch returns `410 Gone` for resourceVersion `55210`
-- **THEN** the system relists the Applications and sends no message for Applications whose state did not change
+- **THEN** the system relists the Applications, sends no message for Applications whose state did not change, and sends once for any known Application that entered a new sync failure or `Degraded` state during the gap
 
 #### Scenario: Telegram send fails
 - **WHEN** Telegram rejects the degraded message for `grafana`

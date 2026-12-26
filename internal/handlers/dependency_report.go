@@ -1,9 +1,9 @@
 package handlers
 
 import (
-	"crypto/subtle"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -16,15 +16,16 @@ import (
 // DependencyReportHandler receives the Renovate report posted by the dependency-report Job and
 // delivers it to Telegram. It only checks, parses and orchestrates; the report logic is in depreport.
 type DependencyReportHandler struct {
-	cfg       config.DependencyReportConfig
-	cat       *messages.Catalog
-	loc       *time.Location
-	aggregate func(depreport.Report, []string, time.Time) depreport.Summary
-	caption   depreport.Presenter
-	document  depreport.Presenter
-	deliverer *depreport.Deliverer
-	logger    *zap.Logger
-	now       func() time.Time // when the report was received; a field so tests can set it
+	cfg        config.DependencyReportConfig
+	cat        *messages.Catalog
+	loc        *time.Location
+	aggregate  func(depreport.Report, []string, time.Time) depreport.Summary
+	caption    depreport.Presenter
+	document   depreport.Presenter
+	deliverer  *depreport.Deliverer
+	deliveries *sync.WaitGroup
+	logger     *zap.Logger
+	now        func() time.Time // when the report was received; a field so tests can set it
 }
 
 // NewDependencyReportHandler returns the handler for cfg. The catalog and the zone come from the
@@ -73,8 +74,7 @@ func (h *DependencyReportHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 // authorized compares the configured token header to the token in constant time.
 func (h *DependencyReportHandler) authorized(r *http.Request) bool {
-	got := []byte(r.Header.Get(h.cfg.TokenHeader))
-	return subtle.ConstantTimeCompare(got, []byte(h.cfg.WebhookToken)) == 1
+	return validToken(r, h.cfg.TokenHeader, h.cfg.WebhookToken)
 }
 
 // rejectSubmission answers a request that could not be read: 413 when it is too large, else 400.
@@ -89,9 +89,18 @@ func (h *DependencyReportHandler) rejectSubmission(w http.ResponseWriter, err er
 
 // answer sends 202 and then delivers in the background.
 func (h *DependencyReportHandler) answer(w http.ResponseWriter, sub depreport.Submission, delivery depreport.Delivery) {
+	deliveries := h.deliveries
+	if deliveries != nil {
+		deliveries.Add(1)
+	}
 	w.WriteHeader(http.StatusAccepted)
 	h.logger.Info("Dependency report accepted", zap.String("pod", sub.Pod), zap.Int("exit_code", sub.ExitCode), zap.Bool("document", delivery.Document != nil))
-	go h.deliverer.Deliver(delivery)
+	go func() {
+		if deliveries != nil {
+			defer deliveries.Done()
+		}
+		h.deliverer.Deliver(delivery)
+	}()
 }
 
 // failureDelivery is the failure message of a Renovate run that failed. It has no document.

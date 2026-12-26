@@ -30,7 +30,7 @@ func NewProcessorManager(emailConfig config.EmailConfig, sender messageSender, l
 	return manager, nil
 }
 
-// logLoaded logs the extractor of a service, and warns when it runs on the generic default pattern.
+// logLoaded logs the extractor of a service.
 func logLoaded(logger *zap.Logger, service config.ServiceConfig) {
 	extractor := service.Config.EffectiveExtractor()
 	logger.Info("Loaded email processor",
@@ -38,11 +38,6 @@ func logLoaded(logger *zap.Logger, service config.ServiceConfig) {
 		zap.String("email_from", service.Config.EmailFrom),
 		zap.Strings("email_subjects", service.Config.EmailSubject),
 		zap.String("extractor", extractor))
-	if extractor == config.ExtractorPattern && service.Config.CodePattern == "" {
-		logger.Warn("Email service uses the generic default code pattern",
-			zap.String("service", service.Name),
-			zap.String("code_pattern", config.DefaultCodePattern))
-	}
 }
 
 // Senders returns the email_from of every service that sets one, in config order.
@@ -54,6 +49,16 @@ func (pm *Manager) Senders() []string {
 		}
 	}
 	return senders
+}
+
+// Matches reports whether any configured processor accepts email.
+func (pm *Manager) Matches(email models.Email) bool {
+	for _, processor := range pm.processors {
+		if processor.ShouldProcess(email) {
+			return true
+		}
+	}
+	return false
 }
 
 // Dispatch offers the email to the services in config order and processes it with the first one that
@@ -79,8 +84,5 @@ func (pm *Manager) Dispatch(email models.Email) (models.EmailProcessor, error) {
 		return processor, nil
 	}
 
-	pm.logger.Info("Email ignored (no matching processor)",
-		zap.String("subject", email.Subject),
-		zap.String("from", email.From))
 	return nil, nil
 }

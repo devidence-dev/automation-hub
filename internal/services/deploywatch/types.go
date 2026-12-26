@@ -39,7 +39,7 @@ type EventSource[T any] interface {
 // Reducer is a pure state machine that tracks resource state across list/watch events
 // and time-based sweeps, returning catalog messages to notify.
 type Reducer[T any] interface {
-	Seed(items []T, now time.Time)
+	Seed(items []T, now time.Time) []Message
 	Apply(ev Event[T], now time.Time) []Message
 	Sweep(now time.Time) []Message
 }

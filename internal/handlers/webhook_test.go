@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"automation-hub/internal/config"
 	"automation-hub/internal/messages"
@@ -233,4 +234,69 @@ func loadCatalog(t *testing.T) *messages.Catalog {
 		t.Fatal(err)
 	}
 	return cat
+}
+
+type torrentAuthCase struct {
+	name        string
+	token       string
+	header      string
+	reqHeader   string
+	reqToken    string
+	wantCode    int
+	wantSent    int
+	wantWarning int
+}
+
+func TestHandleTorrentCompleteAuth(t *testing.T) {
+	tests := []torrentAuthCase{
+		{name: "no token configured allows request and warns", wantCode: http.StatusOK, wantSent: 1, wantWarning: 1},
+		{name: "default header with matching token", token: "secret", reqHeader: "X-Webhook-Token", reqToken: "secret", wantCode: http.StatusOK, wantSent: 1},
+		{name: "missing token returns 401", token: "secret", wantCode: http.StatusUnauthorized, wantSent: 0},
+		{name: "wrong token returns 401", token: "secret", reqHeader: "X-Webhook-Token", reqToken: "nope", wantCode: http.StatusUnauthorized, wantSent: 0},
+		{name: "custom header with matching token", token: "secret", header: "X-Custom-Token", reqHeader: "X-Custom-Token", reqToken: "secret", wantCode: http.StatusOK, wantSent: 1},
+		{name: "default header rejected when custom header configured", token: "secret", header: "X-Custom-Token", reqHeader: "X-Webhook-Token", reqToken: "secret", wantCode: http.StatusUnauthorized, wantSent: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runTorrentAuthCase(t, tt)
+		})
+	}
+}
+
+func runTorrentAuthCase(t *testing.T, tt torrentAuthCase) {
+	t.Helper()
+	core, logs := observer.New(zap.WarnLevel)
+	sender := &metadataWebhookSender{}
+	hook := config.WebhookConfig{
+		Name: "qbittorrent",
+		Path: "/webhook/qbittorrent",
+		Config: config.WebhookProcessorConfig{
+			TelegramChatID:  "123",
+			TelegramMessage: "%s %s",
+			WebhookToken:    tt.token,
+			TokenHeader:     tt.header,
+		},
+	}
+	route, err := newTorrentRoute(hook, RouteEnv{TorrentSender: sender, Logger: zap.New(core)})
+	if err != nil {
+		t.Fatalf("newTorrentRoute() error = %v", err)
+	}
+	if got := logs.FilterMessage("Webhook has no token configured; requests are unauthenticated").Len(); got != tt.wantWarning {
+		t.Errorf("warnings = %d, want %d", got, tt.wantWarning)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/webhook/qbittorrent", strings.NewReader(`{"torrent_name":"Debian ISO","save_path":"/d"}`))
+	if tt.reqHeader != "" {
+		req.Header.Set(tt.reqHeader, tt.reqToken)
+	}
+	w := httptest.NewRecorder()
+	route.Handler.ServeHTTP(w, req)
+
+	if w.Code != tt.wantCode {
+		t.Errorf("status = %d, want %d", w.Code, tt.wantCode)
+	}
+	if sender.templates != tt.wantSent {
+		t.Errorf("sent = %d, want %d", sender.templates, tt.wantSent)
+	}
 }

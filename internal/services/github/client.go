@@ -4,20 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"automation-hub/internal/httpx"
 
 	"go.uber.org/zap"
 )
-
-// defaultTestTimeout is the request timeout of the NewClientWithBaseURL fallback client, the 30s
-// of the default transport this client used before. Production clients take github.http.timeout.
-const defaultTestTimeout = 30 * time.Second
 
 // Config holds the settings of the GitHub client. The caller fills it from its own configuration.
 type Config struct {
@@ -39,14 +35,6 @@ type Client struct {
 // NewClient builds a client whose transport comes from cfg.HTTP and whose requests go to cfg.APIURL.
 func NewClient(cfg Config, logger *zap.Logger) *Client {
 	return newClient(cfg.Token, httpx.NewClient(cfg.HTTP), cfg.APIURL, cfg.MaxResponseBytes, logger)
-}
-
-// NewClientWithBaseURL lets tests point the client at an httptest.Server.
-func NewClientWithBaseURL(token, baseURL string, httpClient *http.Client, logger *zap.Logger) *Client {
-	if httpClient == nil {
-		httpClient = httpx.NewClient(httpx.Settings{Timeout: defaultTestTimeout})
-	}
-	return newClient(token, httpClient, baseURL, httpx.DefaultMaxResponseBytes, logger)
 }
 
 func newClient(token string, httpClient *http.Client, baseURL string, maxResponseBytes int64, logger *zap.Logger) *Client {
@@ -76,7 +64,8 @@ func (c *Client) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile
 		return "", err
 	}
 	resp, err := httpx.Send(ctx, c.httpClient, req, c.maxResponseBytes)
-	if err != nil {
+	// An oversized answer still carries its status, so decodeDispatch can tell an accepted run from a failure.
+	if err != nil && !errors.Is(err, httpx.ErrResponseTooLarge) {
 		return "", fmt.Errorf("dispatch workflow request: %w", err)
 	}
 	return c.decodeDispatch(resp)

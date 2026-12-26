@@ -15,16 +15,12 @@ import (
 // GenericEmailProcessor forwards the code of the emails one service matches. It composes a matcher,
 // body preparation, a CodeExtractor and a TemplateNotifier.
 type GenericEmailProcessor struct {
-	name         string
 	config       config.ServiceProcessorConfig
 	extractor    CodeExtractor
 	notifier     TemplateNotifier
 	logger       *zap.Logger
 	notFoundText string
 }
-
-// The poller finds mark-as-read with a runtime type assertion to models.ReadMarker.
-var _ models.ReadMarker = (*GenericEmailProcessor)(nil)
 
 // NewGenericEmailProcessor builds the processor of one service. logPreviewLength caps the text shown in
 // not-found warnings. It fails when the service's regexes do not compile.
@@ -35,7 +31,6 @@ func NewGenericEmailProcessor(name string, serviceConfig config.ServiceProcessor
 		return nil, fmt.Errorf("service %q: %w", name, err)
 	}
 	return &GenericEmailProcessor{
-		name:      name,
 		config:    serviceConfig,
 		extractor: extractor,
 		notifier: TemplateNotifier{
@@ -72,16 +67,8 @@ func (p *GenericEmailProcessor) Process(email models.Email) error {
 	return p.notifier.Notify(p.extractCode(email.TextPlain))
 }
 
-func (p *GenericEmailProcessor) GetName() string {
-	return p.name
-}
-
 func (p *GenericEmailProcessor) GetSender() string {
 	return p.config.EmailFrom
-}
-
-func (p *GenericEmailProcessor) ShouldMarkAsRead() bool {
-	return p.config.ShouldMarkAsRead()
 }
 
 // extractCode prepares the body, extracts the code and substitutes the not-found text when none is found.

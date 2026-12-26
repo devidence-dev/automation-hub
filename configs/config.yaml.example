@@ -29,7 +29,7 @@ server:
 #     keep_alive: "30s"
 #     max_idle_conns: 100
 #     idle_conn_timeout: "90s"
-#     max_response_bytes: 1048576
+#     max_response_bytes: 16777216  # 16 MiB cap on every response body read
 # telegram:
 #   http:
 #     timeout: "40s"                  # whole request, default poll_timeout + 10s
@@ -218,6 +218,7 @@ email:
   username: "{{EMAIL_USERNAME}}"
   password: "{{EMAIL_PASSWORD}}"
   polling_interval: 20 # Polling interval in seconds
+  # timeout: "30s"  # Optional: IMAP dial and per-command timeout (duration string, must be positive)
   # log_preview_length: 200  # Optional: characters of the searched text shown in not-found warnings; must not be negative
   services:
     # Every service needs a non-empty email_from. An empty one would match every sender, so startup fails.
@@ -231,7 +232,6 @@ email:
         code_pattern: "\\b\\d{6}\\b"  # the 6-digit code
         # The code sits in the header block, so the headers are kept.
         strip_mime_headers: false
-        # mark_as_read: false  # Optional: leave the email unread after processing (default: true)
         # not_found_text: "Not found"  # Optional: sent when no code is found (default: Not found)
     - name: "openai"
       config:
@@ -274,6 +274,8 @@ hook:
       #   timeout: 5s # default
       #   poster_width: 1000   # default; 0 keeps the original OMDb poster
       #   plot_max_chars: 200   # default; 0 hides the plot
+      # webhook_token: "{{QBITTORRENT_WEBHOOK_TOKEN}}"  # Optional: enables constant-time token auth; unset logs a warning at registration
+      # token_header: "X-Webhook-Token"  # Optional: header carrying webhook_token (default X-Webhook-Token)
       # max_body_bytes: 1048576  # Optional: body cap in bytes; a larger body gets 413 (default 1 MiB)
   # - name: "other-webhook"
   #   path: "/webhook/other-webhook"

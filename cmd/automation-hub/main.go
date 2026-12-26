@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	_ "log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -77,7 +77,8 @@ func main() {
 	startDeploymentWatch(ctx, cfg, newDeploymentWatchClient(cfg, logger), telegramClient, logger)
 	startApplicationWatch(ctx, cfg, newApplicationWatchClient(cfg, logger), telegramClient, logger)
 
-	srv := newHTTPServer(cfg, telegramClient, logger)
+	var deliveries sync.WaitGroup
+	srv := newHTTPServer(cfg, telegramClient, &deliveries, logger)
 	startServer(srv, logger)
 
 	// Wait for interrupt signal
@@ -85,7 +86,7 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	shutdownServer(srv, sched, cfg.Server.ShutdownTimeout, logger)
+	shutdownServer(srv, sched, &deliveries, cfg.Server.ShutdownTimeout, logger)
 	logger.Info("Server exited")
 }
 
@@ -419,7 +420,7 @@ func newKubeClient(cfg *config.Config, logger *zap.Logger) handlers.KubeClient {
 }
 
 // newHTTPServer wires the webhook routes and returns the server, not yet listening.
-func newHTTPServer(cfg *config.Config, telegramClient *telegram.Client, logger *zap.Logger) *http.Server {
+func newHTTPServer(cfg *config.Config, telegramClient *telegram.Client, deliveries *sync.WaitGroup, logger *zap.Logger) *http.Server {
 	router := mux.NewRouter()
 	registerRoutes(router, cfg, handlers.RouteEnv{
 		Telegram:         telegramClient,
@@ -427,6 +428,7 @@ func newHTTPServer(cfg *config.Config, telegramClient *telegram.Client, logger *
 		Catalog:          cfg.Catalog,
 		Location:         cfg.Location,
 		Sender:           telegramClient,
+		Deliveries:       deliveries,
 		Logger:           logger,
 	})
 
@@ -448,8 +450,9 @@ func startServer(srv *http.Server, logger *zap.Logger) {
 	}()
 }
 
-// shutdownServer stops the scheduler, then the HTTP server, within the shutdown timeout.
-func shutdownServer(srv *http.Server, sched *scheduler.Scheduler, timeout time.Duration, logger *zap.Logger) {
+// shutdownServer stops the scheduler, then the HTTP server, then waits for pending deliveries,
+// all within the shutdown timeout.
+func shutdownServer(srv *http.Server, sched *scheduler.Scheduler, deliveries *sync.WaitGroup, timeout time.Duration, logger *zap.Logger) {
 	if sched != nil {
 		logger.Info("Stopping scheduler...")
 		sched.Stop()
@@ -460,6 +463,24 @@ func shutdownServer(srv *http.Server, sched *scheduler.Scheduler, timeout time.D
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Fatal("Server forced to shutdown", zap.Error(err))
+	}
+	waitDeliveries(shutdownCtx, deliveries, logger)
+}
+
+// waitDeliveries waits for deliveries to finish until ctx expires. A nil WaitGroup is a no-op.
+func waitDeliveries(ctx context.Context, deliveries *sync.WaitGroup, logger *zap.Logger) {
+	if deliveries == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		deliveries.Wait()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		logger.Warn("Timed out waiting for pending deliveries", zap.Error(ctx.Err()))
 	}
 }
 

@@ -3,7 +3,9 @@ package httpx
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,18 +73,50 @@ func TestNewClientWithoutEnvProxyOrHTTP2(t *testing.T) {
 	}
 }
 
-func TestSendCapsBodyAtLimit(t *testing.T) {
+func TestSendBodyLimit(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		bodyLen    int
+		maxBytes   int64
+		wantErrIs  error
+		wantStatus string
+	}{
+		{name: "exact limit succeeds", status: http.StatusOK, bodyLen: 1024, maxBytes: 1024},
+		{name: "one byte over limit fails", status: http.StatusOK, bodyLen: 1025, maxBytes: 1024, wantErrIs: ErrResponseTooLarge, wantStatus: "200 OK"},
+		{name: "error status over limit fails", status: http.StatusInternalServerError, bodyLen: 2000, maxBytes: 1024, wantErrIs: ErrResponseTooLarge, wantStatus: "500 Internal Server Error"},
+		{name: "max int64 limit does not overflow", status: http.StatusOK, bodyLen: 16, maxBytes: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runSendBodyLimitCase(t, tt.status, tt.bodyLen, tt.maxBytes, tt.wantErrIs, tt.wantStatus)
+		})
+	}
+}
+
+func runSendBodyLimitCase(t *testing.T, status, bodyLen int, maxBytes int64, wantErrIs error, wantStatus string) {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, strings.Repeat("x", 2000))
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, strings.Repeat("x", bodyLen))
 	}))
 	defer srv.Close()
 
-	resp, err := Send(context.Background(), srv.Client(), Request{Method: http.MethodGet, URL: srv.URL}, 1024)
+	resp, err := Send(context.Background(), srv.Client(), Request{Method: http.MethodGet, URL: srv.URL}, maxBytes)
+	if wantErrIs != nil {
+		if !errors.Is(err, wantErrIs) {
+			t.Fatalf("Send() error = %v, want errors.Is(%v)", err, wantErrIs)
+		}
+		if !strings.Contains(err.Error(), wantStatus) || !strings.Contains(err.Error(), "1024") {
+			t.Errorf("error = %q, want status %q and limit 1024", err.Error(), wantStatus)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("Send() error = %v", err)
 	}
-	if len(resp.Body) != 1024 {
-		t.Errorf("body length = %d, want 1024", len(resp.Body))
+	if len(resp.Body) != bodyLen {
+		t.Errorf("body length = %d, want %d", len(resp.Body), bodyLen)
 	}
 }
 

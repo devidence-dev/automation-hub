@@ -16,18 +16,20 @@ func TestEffectiveDefaults(t *testing.T) {
 	}{
 		{"polling interval unset", EmailConfig{}.EffectivePollingInterval(), 60 * time.Second},
 		{"polling interval set", EmailConfig{PollingInterval: 20}.EffectivePollingInterval(), 20 * time.Second},
+		{"email timeout unset", EmailConfig{}.EffectiveTimeout(), 30 * time.Second},
+		{"email timeout set", EmailConfig{Timeout: 12 * time.Second}.EffectiveTimeout(), 12 * time.Second},
 		{"preview unset", EmailConfig{}.EffectiveLogPreviewLength(), 200},
 		{"preview set", EmailConfig{LogPreviewLength: 50}.EffectiveLogPreviewLength(), 50},
 		{"extractor unset", ServiceProcessorConfig{}.EffectiveExtractor(), ExtractorPattern},
 		{"extractor set", ServiceProcessorConfig{Extractor: ExtractorMarker}.EffectiveExtractor(), ExtractorMarker},
-		{"code pattern unset", ServiceProcessorConfig{}.EffectiveCodePattern(), `\b[a-zA-Z0-9]{4,8}\b`},
-		{"code pattern set", ServiceProcessorConfig{CodePattern: `\d{6}`}.EffectiveCodePattern(), `\d{6}`},
 		{"not found unset", ServiceProcessorConfig{}.EffectiveNotFoundText(), "Not found"},
 		{"not found set", ServiceProcessorConfig{NotFoundText: "No code in email"}.EffectiveNotFoundText(), "No code in email"},
 		{"strip unset", ServiceProcessorConfig{}.EffectiveStripMIMEHeaders(), true},
 		{"strip false", ServiceProcessorConfig{StripMIMEHeaders: &strip}.EffectiveStripMIMEHeaders(), false},
 		{"body cap unset", WebhookProcessorConfig{}.EffectiveMaxBodyBytes(), int64(1048576)},
 		{"body cap set", WebhookProcessorConfig{MaxBodyBytes: 1024}.EffectiveMaxBodyBytes(), int64(1024)},
+		{"token header unset", WebhookProcessorConfig{}.EffectiveTokenHeader(), DefaultWebhookTokenHeader},
+		{"token header set", WebhookProcessorConfig{TokenHeader: "X-Custom-Token"}.EffectiveTokenHeader(), "X-Custom-Token"}, //nolint:gosec // G101 false positive: HTTP header name, not a credential
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,6 +55,34 @@ func TestLoad_NegativeMaxBodyBytes(t *testing.T) {
 	}
 }
 
+func TestLoad_WebhookTokenHeaderValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		header  string
+		wantErr string
+	}{
+		{name: "valid custom header", header: "X-My-Token"},
+		{name: "empty header uses default", header: ""},
+		{name: "header with space rejected", header: "X My Token", wantErr: "hook.qbittorrent.config.token_header"},
+		{name: "header with tab rejected", header: "X\tToken", wantErr: "hook.qbittorrent.config.token_header"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := "hook:\n  - name: qbittorrent\n    path: /webhook/qbittorrent\n    config:\n      token_header: \"" + tt.header + "\"\n"
+			_, err := loadYAML(t, content)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want one naming %s", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoad_EmailDefaults(t *testing.T) {
 	cfg, err := loadYAML(t, "email:\n  host: imap.example.com\n")
 	if err != nil {
@@ -61,8 +91,42 @@ func TestLoad_EmailDefaults(t *testing.T) {
 	if got := cfg.Email.EffectivePollingInterval(); got != 60*time.Second {
 		t.Errorf("poll interval = %s, want 60s", got)
 	}
+	if got := cfg.Email.Timeout; got != 30*time.Second {
+		t.Errorf("timeout = %s, want 30s", got)
+	}
 	if got := cfg.Email.EffectiveLogPreviewLength(); got != 200 {
 		t.Errorf("log preview = %d, want 200", got)
+	}
+}
+
+func TestLoad_EmailTimeoutValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "valid duration", yaml: "email:\n  timeout: \"15s\"\n", want: 15 * time.Second},
+		{name: "bare integer rejected", yaml: "email:\n  timeout: 15\n", wantErr: "email.timeout"},
+		{name: "zero rejected", yaml: "email:\n  timeout: \"0s\"\n", wantErr: "email.timeout"},
+		{name: "negative rejected", yaml: "email:\n  timeout: \"-5s\"\n", wantErr: "email.timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadYAML(t, tt.yaml)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want one naming %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Email.Timeout != tt.want {
+				t.Errorf("timeout = %s, want %s", cfg.Email.Timeout, tt.want)
+			}
+		})
 	}
 }
 
@@ -114,10 +178,26 @@ func TestValidateEmailServices(t *testing.T) {
 			setting: "  log_preview_length: 0\n",
 		},
 		{
+			name:    "marker without code_pattern loads",
+			service: "    - name: perplexity\n      config:\n" + from + "        extractor: marker\n        code_markers: [\"directly:\"]\n",
+		},
+		{
+			name:    "pattern without code_pattern fails naming service and key",
+			service: "    - name: github\n      config:\n" + from + "        email_subject: [\"code\"]\n",
+			wantErr: `service "github": extractor pattern requires code_pattern`,
+		},
+		{
 			name: "minimal service loads with defaults",
 			service: "    - name: github\n      config:\n        email_from: noreply@github.com\n" +
 				"        email_subject: [\"verification code\"]\n        telegram_chat_id: \"1\"\n" +
-				"        telegram_message: \"Code: %s\"\n",
+				"        telegram_message: \"Code: %s\"\n        code_pattern: \"\\\\b\\\\d{6}\\\\b\"\n",
+		},
+		{
+			name: "legacy mark_as_read key loads without error",
+			service: "    - name: github\n      config:\n        email_from: noreply@github.com\n" +
+				"        email_subject: [\"verification code\"]\n        telegram_chat_id: \"1\"\n" +
+				"        telegram_message: \"Code: %s\"\n        code_pattern: \"\\\\b\\\\d{6}\\\\b\"\n" +
+				"        mark_as_read: false\n",
 		},
 	}
 	for _, tt := range tests {
@@ -171,7 +251,7 @@ func TestLoad_MigratedEmailServices(t *testing.T) {
 	if got := cloudflare.EffectiveExtractor(); got != ExtractorPattern {
 		t.Errorf("cloudflare extractor = %q, want pattern", got)
 	}
-	if got := cloudflare.EffectiveCodePattern(); got != `\b\d{6}\b` {
+	if got := cloudflare.CodePattern; got != `\b\d{6}\b` {
 		t.Errorf("cloudflare code pattern = %q", got)
 	}
 	if cloudflare.EffectiveStripMIMEHeaders() {
@@ -212,7 +292,7 @@ func TestLoad_ExampleEmailServices(t *testing.T) {
 	if cloudflare.EffectiveStripMIMEHeaders() {
 		t.Error("cloudflare strips its MIME headers, want strip_mime_headers false")
 	}
-	if got := cloudflare.EffectiveCodePattern(); got != `\b\d{6}\b` {
+	if got := cloudflare.CodePattern; got != `\b\d{6}\b` {
 		t.Errorf("cloudflare code pattern = %q, want %q", got, `\b\d{6}\b`)
 	}
 
@@ -232,26 +312,5 @@ func TestLoad_ExampleEmailServices(t *testing.T) {
 	}
 	if want := `(?:\d{5,6}|[a-zA-Z0-9]+-[a-zA-Z0-9]+)`; perplexity.CodePattern != want {
 		t.Errorf("perplexity fallback pattern = %q, want %q", perplexity.CodePattern, want)
-	}
-}
-
-func TestShouldMarkAsRead(t *testing.T) {
-	yes, no := true, false
-	tests := []struct {
-		name string
-		mark *bool
-		want bool
-	}{
-		{"unset means read", nil, true},
-		{"explicit true", &yes, true},
-		{"explicit false", &no, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := ServiceProcessorConfig{MarkAsRead: tt.mark}.ShouldMarkAsRead()
-			if got != tt.want {
-				t.Errorf("ShouldMarkAsRead() = %v, want %v", got, tt.want)
-			}
-		})
 	}
 }

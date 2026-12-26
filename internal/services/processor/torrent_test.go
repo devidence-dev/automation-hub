@@ -52,6 +52,41 @@ func TestTorrentProcessor_Process(t *testing.T) {
 	}
 }
 
+func TestTorrentProcessor_EscapesMarkdown(t *testing.T) {
+	tests := []struct {
+		name     string
+		torrent  string
+		savePath string
+		want     string
+	}{
+		{
+			name:     "underscore in save path",
+			torrent:  "Show.S01E01",
+			savePath: "/data/tv_shows",
+			want:     `Download: Show.S01E01 at /data/tv\_shows`,
+		},
+		{
+			name:     "asterisk bracket and backtick in name",
+			torrent:  "Show_*[1080p]`x`",
+			savePath: "/data/[tv]",
+			want:     `Download: Show\_\*\[1080p]` + "\\`x\\`" + ` at /data/\[tv]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sender := &fakeSender{}
+			cfg := &config.WebhookProcessorConfig{TelegramChatID: "123", TelegramMessage: "Download: %s at %s"}
+			proc := NewTorrentProcessor(sender, cfg, zap.NewNop())
+			if err := proc.Process(models.TorrentNotification{TorrentName: tt.torrent, SavePath: tt.savePath}); err != nil {
+				t.Fatalf("Process() error = %v", err)
+			}
+			if len(sender.messages) != 1 || sender.messages[0] != tt.want {
+				t.Errorf("sent %q, want %q", sender.messages, tt.want)
+			}
+		})
+	}
+}
+
 type fakeLookup struct {
 	metadata *media.Metadata
 	err      error

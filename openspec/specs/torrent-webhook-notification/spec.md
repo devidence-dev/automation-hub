@@ -24,6 +24,13 @@ The `qbittorrent` hook SHALL accept a JSON body with `torrent_name` and `save_pa
 - **WHEN** the hook has a `metadata` block, OMDb answers `Movie not found!` for `Unknown.Thing.2031.1080p`
 - **THEN** the chat receives the filled `telegram_message` and the response is `200`
 
+### Requirement: Plain template values are escaped
+The name and the path that fill `telegram_message` MUST be escaped for Telegram legacy Markdown, so a value such as `/data/tv_shows` cannot make Telegram reject the message.
+
+#### Scenario: Markdown characters escaped in plain template
+- **WHEN** the body is `{"torrent_name":"Show_[1080p]*`x`","save_path":"/data/tv_shows"}` and the hook has no `metadata` block
+- **THEN** `_`, `*`, `[` and backticks in both values are escaped for legacy Markdown before filling `telegram_message`
+
 ### Requirement: Body size cap
 The request body SHALL be read up to the hook's `max_body_bytes` (under `hook[].config`). When the key is absent or `0`, the cap MUST be 1048576 bytes (1 MiB). A body larger than the cap MUST get `413` and send nothing to Telegram. A negative `max_body_bytes` MUST fail config loading with an error that names `hook.qbittorrent.config.max_body_bytes`.
 
@@ -42,6 +49,29 @@ The request body SHALL be read up to the hook's `max_body_bytes` (under `hook[].
 #### Scenario: Negative cap
 - **WHEN** the hook has `max_body_bytes: -1`
 - **THEN** config loading fails with an error that names `hook.qbittorrent.config.max_body_bytes`
+
+### Requirement: Webhook authentication
+The `qbittorrent` hook SHALL support the optional `webhook_token` and `token_header` (default `X-Webhook-Token`) under `hook[].config`. When `webhook_token` is set, the hub MUST compare the header to it in constant time, and a request without a matching token MUST get `401` and send nothing to Telegram. When it is unset, requests SHALL be accepted and route registration SHALL log one warning. A `token_header` with spaces or tabs MUST fail config loading.
+
+#### Scenario: Missing or wrong token
+- **WHEN** the hook has `webhook_token: "secret"` and a POST arrives without `X-Webhook-Token` or with a different value
+- **THEN** the response is `401` and no Telegram message is sent
+
+#### Scenario: Matching token
+- **WHEN** the hook has `webhook_token: "secret"` and a POST arrives with `X-Webhook-Token: secret`
+- **THEN** the request is processed normally
+
+#### Scenario: Custom token header
+- **WHEN** the hook has `webhook_token: "secret"` and `token_header: "X-Custom-Token"`
+- **THEN** a POST carrying only `X-Webhook-Token: secret` gets `401`, and a POST carrying `X-Custom-Token: secret` is accepted
+
+#### Scenario: No token configured
+- **WHEN** the hook has no `webhook_token`
+- **THEN** route registration logs one warning and requests are accepted without a token header
+
+#### Scenario: Invalid token header
+- **WHEN** the hook has `token_header: "X Bad"`
+- **THEN** config loading fails with an error that names `hook.qbittorrent.config.token_header`
 
 ### Requirement: Hook configuration lookup
 The `qbittorrent` hook configuration SHALL be resolved once, when the route is registered, and handed to the handler, so the body cap is known before the body is read. When the `hook:` list has no `qbittorrent` entry, no route is mounted and a `POST` to its path MUST get `404`, regardless of the body.

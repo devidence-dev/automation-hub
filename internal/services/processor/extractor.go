@@ -18,7 +18,10 @@ type CodeExtractor interface {
 func newCodeExtractor(cfg config.ServiceProcessorConfig, logPreviewLength int, logger *zap.Logger) (CodeExtractor, error) {
 	switch cfg.EffectiveExtractor() {
 	case config.ExtractorPattern:
-		pattern, err := regexp.Compile(cfg.EffectiveCodePattern())
+		if cfg.CodePattern == "" {
+			return nil, fmt.Errorf("code_pattern is required for extractor %s", config.ExtractorPattern)
+		}
+		pattern, err := regexp.Compile(cfg.CodePattern)
 		if err != nil {
 			return nil, fmt.Errorf("code_pattern: %w", err)
 		}

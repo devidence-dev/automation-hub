@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -15,6 +17,9 @@ import (
 
 // DefaultMaxResponseBytes is the body cap of a response that the config leaves uncapped: 1 MiB.
 const DefaultMaxResponseBytes int64 = 1 << 20
+
+// ErrResponseTooLarge is returned by Send when a response body exceeds maxBytes.
+var ErrResponseTooLarge = errors.New("response body too large")
 
 // Settings are the transport values of one client. A zero ResponseHeaderTimeout or
 // ExpectContinueTimeout means no limit, and a nil TLSConfig means the system roots.
@@ -73,8 +78,11 @@ func newDialer(s Settings) *net.Dialer {
 	return &net.Dialer{Timeout: s.DialTimeout, KeepAlive: s.KeepAlive}
 }
 
-// Send sends req with client and reads the response body up to maxBytes. The status is
-// returned as it is: the caller decides what a status means.
+// Send sends req with client and reads the response body. When the body is longer than
+// maxBytes, it returns an error wrapping ErrResponseTooLarge that names the HTTP status
+// and the limit, together with the Response cut at maxBytes, for a caller that must not treat
+// an accepted request as failed. A body of exactly maxBytes succeeds. The status is returned
+// as it is: the caller decides what a status means.
 func Send(ctx context.Context, client *http.Client, req Request, maxBytes int64) (Response, error) {
 	var body io.Reader
 	if req.Body != nil {
@@ -94,9 +102,19 @@ func Send(ctx context.Context, client *http.Client, req Request, maxBytes int64)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	readLimit := maxBytes
+	checkLimit := maxBytes >= 0 && maxBytes < math.MaxInt64
+	if checkLimit {
+		readLimit = maxBytes + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	if err != nil {
 		return Response{}, fmt.Errorf("read response: %w", err)
 	}
-	return Response{StatusCode: resp.StatusCode, Status: resp.Status, Body: data}, nil
+	response := Response{StatusCode: resp.StatusCode, Status: resp.Status, Body: data}
+	if checkLimit && int64(len(data)) > maxBytes {
+		response.Body = data[:maxBytes]
+		return response, fmt.Errorf("%w: status %s exceeded limit of %d bytes", ErrResponseTooLarge, resp.Status, maxBytes)
+	}
+	return response, nil
 }

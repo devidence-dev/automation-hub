@@ -236,11 +236,11 @@ func TestDoJSONCapsErrorBody(t *testing.T) {
 	client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
 	client.maxBytes = 1024
 	err := client.doJSON(context.Background(), apiCall{method: http.MethodGet, endpoint: server.URL, wantStatus: http.StatusOK})
-	if err == nil {
-		t.Fatal("doJSON() error = nil, want status error")
+	if !errors.Is(err, httpx.ErrResponseTooLarge) {
+		t.Fatalf("doJSON() error = %v, want errors.Is(ErrResponseTooLarge)", err)
 	}
-	if got := strings.Count(err.Error(), "x"); got != 1024 {
-		t.Errorf("error carries %d body bytes, want 1024", got)
+	if !strings.Contains(err.Error(), "500 Internal Server Error") || !strings.Contains(err.Error(), "1024") {
+		t.Errorf("error = %q, want status 500 Internal Server Error and limit 1024", err.Error())
 	}
 }
 
@@ -477,8 +477,11 @@ func TestCreateJobFromCronJobCapsCronJobBody(t *testing.T) {
 	client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
 	client.maxBytes = 1024
 	_, err := client.CreateJobFromCronJob(context.Background(), "internal-apps", "dependency-report")
-	if err == nil || !strings.Contains(err.Error(), "decode response") {
-		t.Fatalf("CreateJobFromCronJob() error = %v, want decode response failure", err)
+	if !errors.Is(err, httpx.ErrResponseTooLarge) {
+		t.Fatalf("CreateJobFromCronJob() error = %v, want errors.Is(ErrResponseTooLarge)", err)
+	}
+	if !strings.Contains(err.Error(), "200 OK") || !strings.Contains(err.Error(), "1024") {
+		t.Errorf("error = %q, want status 200 OK and limit 1024", err.Error())
 	}
 	if posted != nil {
 		t.Errorf("a Job was posted for a truncated CronJob: %v", posted)
@@ -553,6 +556,7 @@ func TestListDeployments(t *testing.T) {
 	      },
 	      "status": {
 	        "observedGeneration": 8,
+	        "replicas": 2,
 	        "updatedReplicas": 2,
 	        "readyReplicas": 2,
 	        "availableReplicas": 2,
@@ -578,6 +582,7 @@ func TestListDeployments(t *testing.T) {
 	      },
 	      "status": {
 	        "observedGeneration": 4,
+	        "replicas": 1,
 	        "updatedReplicas": 1,
 	        "readyReplicas": 0,
 	        "availableReplicas": 0,
@@ -603,6 +608,7 @@ func TestListDeployments(t *testing.T) {
 					Generation:         8,
 					ObservedGeneration: 8,
 					Replicas:           2,
+					StatusReplicas:     2,
 					UpdatedReplicas:    2,
 					ReadyReplicas:      2,
 					AvailableReplicas:  2,
@@ -625,6 +631,7 @@ func TestListDeployments(t *testing.T) {
 					Generation:         5,
 					ObservedGeneration: 4,
 					Replicas:           1, // spec.replicas omitted defaults to 1
+					StatusReplicas:     1,
 					UpdatedReplicas:    1,
 					ReadyReplicas:      0,
 					AvailableReplicas:  0,
@@ -646,11 +653,11 @@ func TestListDeployments(t *testing.T) {
 			wantErr: "403",
 		},
 		{
-			name:     "truncated body fails decode",
+			name:     "oversized body returns ErrResponseTooLarge",
 			status:   http.StatusOK,
 			body:     listBody,
 			maxBytes: 64,
-			wantErr:  "decode response",
+			wantErr:  httpx.ErrResponseTooLarge.Error(),
 		},
 	}
 
@@ -799,5 +806,156 @@ func TestWatchOutlivesRequestTimeout(t *testing.T) {
 	}
 	if events[0].ResourceVersion != "100" || events[1].ResourceVersion != "101" {
 		t.Errorf("event resourceVersions = [%s, %s], want [100, 101]", events[0].ResourceVersion, events[1].ResourceVersion)
+	}
+}
+
+func TestRolloutComplete(t *testing.T) {
+	tests := []struct {
+		name string
+		dep  Deployment
+		want bool
+	}{
+		{
+			name: "complete single replica",
+			dep:  Deployment{Generation: 2, ObservedGeneration: 2, Replicas: 1, StatusReplicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			want: true,
+		},
+		{
+			name: "surge state with old pod still present is not complete",
+			dep:  Deployment{Generation: 2, ObservedGeneration: 2, Replicas: 1, StatusReplicas: 2, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			want: false,
+		},
+		{
+			name: "scale to zero completes when no pods remain",
+			dep:  Deployment{Generation: 3, ObservedGeneration: 3, Replicas: 0, StatusReplicas: 0, UpdatedReplicas: 0, ReadyReplicas: 0, AvailableReplicas: 0},
+			want: true,
+		},
+		{
+			name: "scale to zero is not complete while old pod terminates",
+			dep:  Deployment{Generation: 3, ObservedGeneration: 3, Replicas: 0, StatusReplicas: 1, UpdatedReplicas: 0, ReadyReplicas: 0, AvailableReplicas: 0},
+			want: false,
+		},
+		{
+			name: "unobserved generation is not complete",
+			dep:  Deployment{Generation: 3, ObservedGeneration: 2, Replicas: 1, StatusReplicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.dep.RolloutComplete(); got != tt.want {
+				t.Errorf("RolloutComplete() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWaitForRolloutWaitsPastSurgeState(t *testing.T) {
+	var requests int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&requests, 1)
+		statusReplicas := int32(2) // old pod still surging
+		if n >= 3 {
+			statusReplicas = 1
+		}
+		w.WriteHeader(http.StatusOK)
+		body, _ := json.Marshal(map[string]any{
+			"metadata": map[string]any{"generation": 2},
+			"spec":     map[string]any{"replicas": 1},
+			"status": map[string]any{
+				"observedGeneration": 2,
+				"replicas":           statusReplicas,
+				"updatedReplicas":    1,
+				"readyReplicas":      1,
+				"availableReplicas":  1,
+			},
+		})
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL("test-token", server.URL, server.Client(), zap.NewNop())
+	if err := client.WaitForRollout(context.Background(), "infrastructure", "github-runner", 10*time.Millisecond); err != nil {
+		t.Fatalf("WaitForRollout() error = %v", err)
+	}
+	if requests < 3 {
+		t.Errorf("requests = %d, want at least 3 polls while surge pod exists", requests)
+	}
+}
+
+func TestServiceAccountTokenRotation(t *testing.T) {
+	var gotAuth []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Query().Get("watch") == "true" {
+			return
+		}
+		_, _ = io.WriteString(w, `{"metadata":{"resourceVersion":"1"},"items":[]}`)
+	}))
+	defer server.Close()
+
+	saDir := t.TempDir()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(filepath.Join(saDir, "ca.crt"), caPEM, 0600); err != nil {
+		t.Fatalf("write ca.crt: %v", err)
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+
+	if _, err := newInClusterClient(saDir, zap.NewNop(), httpx.Settings{Timeout: time.Second}, httpx.DefaultMaxResponseBytes); err == nil {
+		t.Fatal("newInClusterClient() succeeded without token file")
+	}
+
+	tokenFile := filepath.Join(saDir, "token")
+	writeToken := func(val string) {
+		t.Helper()
+		if err := os.WriteFile(tokenFile, []byte(val), 0600); err != nil {
+			t.Fatalf("write token: %v", err)
+		}
+	}
+	writeToken("token-1\n")
+
+	client, err := newInClusterClient(saDir, zap.NewNop(), httpx.Settings{Timeout: time.Second}, httpx.DefaultMaxResponseBytes)
+	if err != nil {
+		t.Fatalf("newInClusterClient() error = %v", err)
+	}
+	client.baseURL = server.URL
+	client.httpClient = server.Client()
+	watchClient := *server.Client()
+	watchClient.Timeout = 0
+	client.watchClient = &watchClient
+
+	assertTokenSequence(t, client, tokenFile, writeToken, &gotAuth)
+}
+
+func assertTokenSequence(t *testing.T, client *Client, tokenFile string, writeToken func(string), gotAuth *[]string) {
+	t.Helper()
+	if _, _, err := client.ListDeployments(context.Background()); err != nil {
+		t.Fatalf("first ListDeployments() error = %v", err)
+	}
+	writeToken("token-2\n")
+	if _, _, err := client.ListDeployments(context.Background()); err != nil {
+		t.Fatalf("second ListDeployments() error = %v", err)
+	}
+	writeToken("token-3\n")
+	if err := client.WatchDeployments(context.Background(), "1", nil); err != nil {
+		t.Fatalf("WatchDeployments() error = %v", err)
+	}
+
+	want := []string{"Bearer token-1", "Bearer token-2", "Bearer token-3"}
+	if !reflect.DeepEqual(*gotAuth, want) {
+		t.Errorf("Authorization headers = %v, want %v", *gotAuth, want)
+	}
+
+	if err := os.Remove(tokenFile); err != nil {
+		t.Fatalf("remove token: %v", err)
+	}
+	if _, _, err := client.ListDeployments(context.Background()); err == nil || !strings.Contains(err.Error(), "read service account token") {
+		t.Errorf("ListDeployments() after token removal error = %v, want read service account token", err)
+	}
+	if err := client.WatchDeployments(context.Background(), "1", nil); err == nil || !strings.Contains(err.Error(), "read service account token") {
+		t.Errorf("WatchDeployments() after token removal error = %v, want read service account token", err)
 	}
 }

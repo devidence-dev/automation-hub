@@ -14,7 +14,7 @@ import (
 	"automation-hub/internal/models"
 )
 
-// fakeSource offers one email to the handler, and returns err after that.
+// fakeSource offers one email to matches/handle, and returns err after that.
 type fakeSource struct {
 	email   models.Email
 	err     error
@@ -22,34 +22,31 @@ type fakeSource struct {
 	marked  []bool
 }
 
-func (s *fakeSource) Unread(senders []string, handle func(models.Email) bool) error {
+func (s *fakeSource) Unread(senders []string, matches func(models.Email) bool, handle func(models.Email) bool) error {
 	s.senders = senders
-	s.marked = append(s.marked, handle(s.email))
+	if matches(s.email) {
+		s.marked = append(s.marked, handle(s.email))
+	}
 	return s.err
 }
 
 // fakeDispatcher returns a fixed outcome for every email.
 type fakeDispatcher struct {
 	senders []string
+	match   bool
 	result  models.EmailProcessor
 	err     error
 }
 
 func (d *fakeDispatcher) Senders() []string { return d.senders }
 
+func (d *fakeDispatcher) Matches(models.Email) bool { return d.match }
+
 func (d *fakeDispatcher) Dispatch(models.Email) (models.EmailProcessor, error) {
 	return d.result, d.err
 }
 
-// markingProcessor is an EmailProcessor that implements models.ReadMarker.
-type markingProcessor struct{ mark bool }
-
-func (markingProcessor) ShouldProcess(models.Email) bool { return true }
-func (markingProcessor) Process(models.Email) error      { return nil }
-func (markingProcessor) GetSender() string               { return "" }
-func (m markingProcessor) ShouldMarkAsRead() bool        { return m.mark }
-
-// plainProcessor is an EmailProcessor without ShouldMarkAsRead.
+// plainProcessor is an EmailProcessor for poller tests.
 type plainProcessor struct{}
 
 func (plainProcessor) ShouldProcess(models.Email) bool { return true }
@@ -63,10 +60,8 @@ func TestPollerMarkAsReadPolicy(t *testing.T) {
 		dispatcher *fakeDispatcher
 		want       bool
 	}{
-		{name: "mark_as_read true marks", dispatcher: &fakeDispatcher{result: markingProcessor{mark: true}}, want: true},
-		{name: "mark_as_read false does not mark", dispatcher: &fakeDispatcher{result: markingProcessor{mark: false}}, want: false},
-		{name: "processor without ShouldMarkAsRead does not mark", dispatcher: &fakeDispatcher{result: plainProcessor{}}, want: false},
-		{name: "dispatch error does not mark", dispatcher: &fakeDispatcher{result: markingProcessor{mark: true}, err: boom}, want: false},
+		{name: "processed email marks read", dispatcher: &fakeDispatcher{result: plainProcessor{}}, want: true},
+		{name: "dispatch error does not mark", dispatcher: &fakeDispatcher{result: plainProcessor{}, err: boom}, want: false},
 		{name: "no match does not mark", dispatcher: &fakeDispatcher{}, want: false},
 	}
 	for _, tt := range tests {

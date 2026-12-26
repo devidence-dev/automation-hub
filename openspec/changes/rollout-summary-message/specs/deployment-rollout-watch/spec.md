@@ -24,12 +24,16 @@ A Deployment's generation increase SHALL start a rollout. The system SHALL send 
 - **AND** the summary message gains a line for `github-runner` in progress
 
 ### Requirement: Completed notification
-The system SHALL send one completed message for a generation when the Deployment reports `observedGeneration` at least equal to `generation`, and updated, ready and available replicas equal to the desired replicas. When grouping is enabled and the Deployment is part of an open summary, the completed state SHALL update its line in that summary in place (see Requirement: Summary message is the first rollout message edited in place).
+The system SHALL send one completed message for a generation when the Deployment reports `observedGeneration` at least equal to `generation`, updated, ready and available replicas equal to the desired replicas, and `status.replicas` equal to `updatedReplicas` (so old pods still terminating or surging do not count as complete). When grouping is enabled and the Deployment is part of an open summary, the completed state SHALL update its line in that summary in place (see Requirement: Summary message is the first rollout message edited in place).
 
 #### Scenario: Completed
-- **WHEN** generation 8 of `internal-apps/automation-hub` with 2 desired replicas reports 2 updated, 2 ready and 2 available and it is the only Deployment of its window
+- **WHEN** generation 8 of `internal-apps/automation-hub` with 2 desired replicas reports 2 total (`status.replicas`), 2 updated, 2 ready and 2 available and it is the only Deployment of its window
 - **THEN** the chat receives one completed message for `automation-hub` in `internal-apps`, with revision 8
 - **AND** the message includes the duration line when the rollout start was observed (see Requirement: Duration line)
+
+#### Scenario: Surge pods still present
+- **WHEN** generation 8 of a 1-replica Deployment reports 1 updated, 1 ready, 1 available and `status.replicas` 2
+- **THEN** the rollout is not treated as complete and no completed message is sent
 
 #### Scenario: Completed inside a grouped window
 - **WHEN** `internal-apps/automation-hub` completes generation 8 while the open summary lists it as in progress
@@ -37,11 +41,15 @@ The system SHALL send one completed message for a generation when the Deployment
 - **AND** no new message is sent
 
 ### Requirement: Failed notification
-The system SHALL send one failed message for a generation when the `Progressing` condition of the Deployment has reason `ProgressDeadlineExceeded`. A failed message SHALL always be a new message, even inside a grouped window; it SHALL NOT be an edit of the summary. The summary line of that Deployment SHALL be edited to show it as failed.
+The system SHALL send one failed message for a generation when the Deployment has `observedGeneration` at least equal to `generation` and its `Progressing` condition has reason `ProgressDeadlineExceeded`. A stale condition left from an earlier generation SHALL NOT fail the new generation. A failed message SHALL always be a new message, even inside a grouped window; it SHALL NOT be an edit of the summary. The summary line of that Deployment SHALL be edited to show it as failed.
 
 #### Scenario: Progress deadline exceeded
-- **WHEN** the `Progressing` condition of `infrastructure/github-runner` generation 5 has reason `ProgressDeadlineExceeded`
+- **WHEN** the `Progressing` condition of `infrastructure/github-runner` generation 5 with `observedGeneration` 5 has reason `ProgressDeadlineExceeded`
 - **THEN** the chat receives one failed message for `github-runner` in `infrastructure`, with revision 5
+
+#### Scenario: Stale failure condition on new generation
+- **WHEN** generation 1 failed with `ProgressDeadlineExceeded`, then an event arrives with generation 2, `observedGeneration` 1 and the old condition
+- **THEN** no failed message is sent for generation 2
 
 #### Scenario: Failure inside a grouped window
 - **WHEN** `infrastructure/github-runner` fails while the open summary lists eight other Deployments

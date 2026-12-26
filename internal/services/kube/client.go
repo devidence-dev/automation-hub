@@ -45,13 +45,9 @@ const (
 // jobNameFormat is <cronjob>-manual-<unix seconds>.
 const jobNameFormat = "%s-manual-%d"
 
-// defaultTestTimeout is the request timeout of the NewClientWithBaseURL fallback client.
-// Production clients take their timeout from kubernetes.http.timeout.
-const defaultTestTimeout = 15 * time.Second
-
 // Client is the small subset of the Kubernetes API needed by automation-hub.
 type Client struct {
-	token       string
+	token       func() (string, error)
 	httpClient  *http.Client
 	watchClient *http.Client
 	baseURL     string
@@ -75,8 +71,14 @@ func newInClusterClient(saDir string, logger *zap.Logger, settings httpx.Setting
 		return nil, fmt.Errorf("not running inside a Kubernetes pod: KUBERNETES_SERVICE_HOST/PORT not set")
 	}
 
-	token, err := os.ReadFile(filepath.Join(filepath.Clean(saDir), "token"))
-	if err != nil {
+	readToken := func() (string, error) {
+		data, err := os.ReadFile(filepath.Join(filepath.Clean(saDir), "token"))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	if _, err := readToken(); err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 
@@ -93,7 +95,7 @@ func newInClusterClient(saDir string, logger *zap.Logger, settings httpx.Setting
 	watchSettings := settings
 	watchSettings.Timeout = 0
 	watchClient := httpx.NewClient(watchSettings)
-	return newClient(strings.TrimSpace(string(token)), httpClient, watchClient, "https://"+net.JoinHostPort(host, port), maxResponseBytes, logger), nil
+	return newClient(readToken, httpClient, watchClient, "https://"+net.JoinHostPort(host, port), maxResponseBytes, logger), nil
 }
 
 // withServiceAccountCA returns settings whose TLS config trusts only the certificates in caPEM.
@@ -106,22 +108,12 @@ func withServiceAccountCA(settings httpx.Settings, caPEM []byte) (httpx.Settings
 	return settings, nil
 }
 
-// NewClientWithBaseURL lets tests point the client at an httptest.Server.
-func NewClientWithBaseURL(token, baseURL string, httpClient *http.Client, logger *zap.Logger) *Client {
-	if httpClient == nil {
-		httpClient = httpx.NewClient(httpx.Settings{Timeout: defaultTestTimeout})
-	}
-	watchClient := *httpClient
-	watchClient.Timeout = 0
-	return newClient(token, httpClient, &watchClient, baseURL, httpx.DefaultMaxResponseBytes, logger)
-}
-
-func newClient(token string, httpClient, watchClient *http.Client, baseURL string, maxBytes int64, logger *zap.Logger) *Client {
+func newClient(readToken func() (string, error), httpClient, watchClient *http.Client, baseURL string, maxBytes int64, logger *zap.Logger) *Client {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	return &Client{
-		token:       token,
+		token:       readToken,
 		httpClient:  httpClient,
 		watchClient: watchClient,
 		baseURL:     strings.TrimRight(baseURL, "/"),
@@ -129,6 +121,14 @@ func newClient(token string, httpClient, watchClient *http.Client, baseURL strin
 		logger:      logger,
 		now:         time.Now,
 	}
+}
+
+func (c *Client) bearerToken() (string, error) {
+	token, err := c.token()
+	if err != nil {
+		return "", fmt.Errorf("read service account token: %w", err)
+	}
+	return bearerPrefix + token, nil
 }
 
 // RestartDeployment triggers a rollout restart, the same effect as
@@ -196,24 +196,8 @@ func buildRestartPatch(restartedAt, originAnnotation, origin string) ([]byte, er
 	return json.Marshal(patch)
 }
 
-type deploymentStatus struct {
-	Metadata struct {
-		Generation int64 `json:"generation"`
-	} `json:"metadata"`
-	Spec struct {
-		Replicas *int32 `json:"replicas"`
-	} `json:"spec"`
-	Status struct {
-		ObservedGeneration int64 `json:"observedGeneration"`
-		Replicas           int32 `json:"replicas"`
-		UpdatedReplicas    int32 `json:"updatedReplicas"`
-		ReadyReplicas      int32 `json:"readyReplicas"`
-		AvailableReplicas  int32 `json:"availableReplicas"`
-	} `json:"status"`
-}
-
-func (c *Client) getDeployment(ctx context.Context, namespace, name string) (deploymentStatus, error) {
-	var parsed deploymentStatus
+func (c *Client) getDeployment(ctx context.Context, namespace, name string) (Deployment, error) {
+	var parsed rawDeployment
 	err := c.doJSON(ctx, apiCall{
 		method:     http.MethodGet,
 		endpoint:   resourceURL(c.baseURL, deploymentPath, namespace, name),
@@ -221,27 +205,16 @@ func (c *Client) getDeployment(ctx context.Context, namespace, name string) (dep
 		out:        &parsed,
 	})
 	if err != nil {
-		return deploymentStatus{}, fmt.Errorf("get deployment: %w", err)
+		return Deployment{}, fmt.Errorf("get deployment: %w", err)
 	}
-	return parsed, nil
-}
-
-func (d deploymentStatus) rolloutComplete() bool {
-	wantReplicas := int32(1)
-	if d.Spec.Replicas != nil {
-		wantReplicas = *d.Spec.Replicas
-	}
-	return d.Status.ObservedGeneration >= d.Metadata.Generation &&
-		d.Status.UpdatedReplicas == wantReplicas &&
-		d.Status.ReadyReplicas == wantReplicas &&
-		d.Status.AvailableReplicas == wantReplicas
+	return parsed.summary(), nil
 }
 
 // WaitForRollout blocks until the Deployment's rollout finishes — the same
 // condition `kubectl rollout status` waits for: the controller has observed
-// the latest template generation, and updated/ready/available replicas all
-// match the desired replica count. It returns ctx.Err() if ctx is cancelled
-// or its deadline passes before that happens.
+// the latest template generation, updated/ready/available replicas all match
+// the desired replica count, and no old pods remain. It returns ctx.Err() if
+// ctx is cancelled or its deadline passes before that happens.
 func (c *Client) WaitForRollout(ctx context.Context, namespace, name string, pollInterval time.Duration) error {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -251,7 +224,7 @@ func (c *Client) WaitForRollout(ctx context.Context, namespace, name string, pol
 		if err != nil {
 			return err
 		}
-		if status.rolloutComplete() {
+		if status.RolloutComplete() {
 			return nil
 		}
 
@@ -391,8 +364,12 @@ type apiCall struct {
 // A status other than wantStatus is an error that carries the capped body. The response is
 // decoded into call.out when it is not nil.
 func (c *Client) doJSON(ctx context.Context, call apiCall) error {
+	auth, err := c.bearerToken()
+	if err != nil {
+		return err
+	}
 	header := http.Header{}
-	header.Set("Authorization", bearerPrefix+c.token)
+	header.Set("Authorization", auth)
 	header.Set("Accept", mediaTypeJSON)
 	if call.contentType != "" {
 		header.Set("Content-Type", call.contentType)
@@ -479,11 +456,15 @@ func (c *Client) watchResource(ctx context.Context, path, resourceVersion string
 		return fmt.Errorf("build watch URL: %w", err)
 	}
 
+	auth, err := c.bearerToken()
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("create watch request: %w", err)
 	}
-	req.Header.Set("Authorization", bearerPrefix+c.token)
+	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", mediaTypeJSON)
 
 	resp, err := c.watchClient.Do(req)

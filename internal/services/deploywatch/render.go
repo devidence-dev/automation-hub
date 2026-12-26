@@ -38,18 +38,6 @@ func imageTag(ref string) string {
 	return ref
 }
 
-// formatImages formats each non-empty container image as its tag (or full reference when untagged),
-// joined with ", ".
-func formatImages(images []string) string {
-	tags := make([]string, 0, len(images))
-	for _, img := range images {
-		if tag := imageTag(img); tag != "" {
-			tags = append(tags, tag)
-		}
-	}
-	return strings.Join(tags, ", ")
-}
-
 // dropEmptyVars returns a copy of vars omitting any entry whose value is empty or whitespace-only,
 // ensuring empty fields are never rendered into notifications.
 func dropEmptyVars(vars map[string]string) map[string]string {
