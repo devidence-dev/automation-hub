@@ -274,6 +274,9 @@ hook:
       #   timeout: 5s # default
       #   poster_width: 1000   # default; 0 keeps the original OMDb poster
       #   plot_max_chars: 200   # default; 0 hides the plot
+      #   tmdb:                 # optional: finds translated titles that OMDb does not know
+      #     access_token: "YOUR_TMDB_READ_ACCESS_TOKEN"  # the API Read Access Token, not the API Key
+      #     base_url: "https://api.themoviedb.org/3" # default
       # webhook_token: "{{QBITTORRENT_WEBHOOK_TOKEN}}"  # Optional: enables constant-time token auth; unset logs a warning at registration
       # token_header: "X-Webhook-Token"  # Optional: header carrying webhook_token (default X-Webhook-Token)
       # max_body_bytes: 1048576  # Optional: body cap in bytes; a larger body gets 413 (default 1 MiB)

@@ -458,9 +458,14 @@ metadata:
   timeout: 5s # default
   poster_width: 1000 # default; 0 keeps the original OMDb poster
   plot_max_chars: 200 # default; 0 hides the plot
+  tmdb: # optional: finds translated titles, such as Spanish release names
+    access_token: "YOUR_TMDB_READ_ACCESS_TOKEN"
+    base_url: "https://api.themoviedb.org/3" # default
 ```
 
-The key belongs in the `CONFIG_YAML` secret. The `internal-apps` NetworkPolicy must allow HTTPS egress to `www.omdbapi.com`. If the lookup fails, the existing template is sent. Without this block, the existing notification is unchanged.
+OMDb matches only the title it lists, usually the English one. With the `tmdb` block, when OMDb does not find the title, the hub searches [TMDB](https://www.themoviedb.org/settings/api) by original, translated and alternative titles, then queries OMDb by the IMDb id it found. `access_token` is the *API Read Access Token* of the TMDB account, not its *API Key*. `timeout` applies to each request.
+
+The key and the token belong in the `CONFIG_YAML` secret. The `internal-apps` NetworkPolicy must allow HTTPS egress to `www.omdbapi.com` and, with the `tmdb` block, to `api.themoviedb.org`. If the lookup fails, the existing template is sent. Without this block, the existing notification is unchanged.
 
 **🎬 Card layout:** the photo caption (or the text message, when there is no poster) has one line per field, in this order, and each field has its own emoji:
 1. the title, linked to its IMDb page, with the year (and `SxxExx` for a series);

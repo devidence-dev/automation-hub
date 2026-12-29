@@ -31,10 +31,14 @@ func (o *omdbClient) Lookup(ctx context.Context, release Release) (*Metadata, er
 		return nil, errors.New("invalid metadata provider URL")
 	}
 	q := u.Query()
-	q.Set("t", release.Title)
 	q.Set("apikey", o.apiKey)
-	if release.Year != "" {
-		q.Set("y", release.Year)
+	if release.IMDbID != "" {
+		q.Set("i", release.IMDbID)
+	} else {
+		q.Set("t", release.Title)
+		if release.Year != "" {
+			q.Set("y", release.Year)
+		}
 	}
 	u.RawQuery = q.Encode()
 	resp, err := httpx.Send(ctx, o.client, httpx.Request{Method: http.MethodGet, URL: u.String()}, httpx.DefaultMaxResponseBytes)

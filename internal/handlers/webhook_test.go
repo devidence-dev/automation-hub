@@ -186,6 +186,39 @@ func TestWebhookMetadata(t *testing.T) {
 	}
 }
 
+// TestWebhookResolvesTranslatedTitle sends a Spanish release name that OMDb knows only by its IMDb id.
+func TestWebhookResolvesTranslatedTitle(t *testing.T) {
+	tmdb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/movie/7/external_ids" {
+			_, _ = w.Write([]byte(`{"imdb_id":"tt123"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"results":[{"id":7}]}`))
+	}))
+	defer tmdb.Close()
+	omdb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("i") != "tt123" {
+			_, _ = w.Write([]byte(`{"Response":"False"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"Response":"True","Title":"The Hunger Games","Poster":"https://example.com/poster"}`))
+	}))
+	defer omdb.Close()
+	sender := &metadataWebhookSender{}
+	metadata := &config.MetadataConfig{Provider: "omdb", APIKey: "secret", BaseURL: omdb.URL, Timeout: time.Second, TMDB: &config.TMDBConfig{AccessToken: "token", BaseURL: tmdb.URL}}
+	hook := config.WebhookConfig{Name: "qbittorrent", Path: "/webhook/qbittorrent", Config: config.WebhookProcessorConfig{TelegramChatID: "123", TelegramMessage: "%s %s", Metadata: metadata}}
+	route, err := newTorrentRoute(hook, RouteEnv{TorrentSender: sender, Catalog: loadCatalog(t), Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/webhook/qbittorrent", strings.NewReader(`{"torrent_name":"Los.juegos.del.hambre.Amanecer.en.la.cosecha.2026.WEB-DL.4k.HDR-Dual-Lat","save_path":"/downloads"}`))
+	w := httptest.NewRecorder()
+	route.Handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || sender.photos != 1 || sender.templates != 0 {
+		t.Fatalf("status %d, sender %#v", w.Code, sender)
+	}
+}
+
 // posterWidthCase is one poster_width setting and the poster URL that the webhook must send to Telegram.
 type posterWidthCase struct {
 	name     string

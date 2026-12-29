@@ -29,7 +29,7 @@ The hub SHALL split a release name into title, an optional four-digit year (1900
 - **THEN** the release is not identifiable and no lookup is made
 
 ### Requirement: OMDb lookup
-When the hook has a `metadata` block with `provider: omdb`, the hub SHALL query OMDb by title, adding the year when the name has one, using the configured `api_key`. A positive answer MUST yield: title, year, IMDb id, IMDb rating, IMDb votes, Rotten Tomatoes score, Metacritic score, genre, runtime, content rating, director, actors, plot and poster URL. A field OMDb reports as `N/A` MUST be treated as absent, never shown. The API key MUST NOT appear in logs. Each lookup MUST end within `metadata.timeout` (default `5s`).
+When the hook has a `metadata` block with `provider: omdb`, the hub SHALL query OMDb by the resolved IMDb id when there is one, and otherwise by title, adding the year when the name has one, using the configured `api_key`. A positive answer MUST yield: title, year, IMDb id, IMDb rating, IMDb votes, Rotten Tomatoes score, Metacritic score, genre, runtime, content rating, director, actors, plot and poster URL. A field OMDb reports as `N/A` MUST be treated as absent, never shown. The API key MUST NOT appear in logs. Each request MUST end within `metadata.timeout` (default `5s`).
 
 #### Scenario: Found
 - **WHEN** OMDb answers `Response: True` for `Coyote vs. Acme` with `imdbRating: 7.6`, `imdbVotes: 12,345`, a `Rotten Tomatoes` rating of `85%`, a `Metacritic` rating of `62/100`, director `Dave Green`, actors `Will Forte, Lana Condor, John Cena`, a plot and a poster URL
@@ -41,14 +41,33 @@ When the hook has a `metadata` block with `provider: omdb`, the hub SHALL query 
 
 #### Scenario: Not found
 - **WHEN** OMDb answers `Response: False` with `Error: Movie not found!`
-- **THEN** the lookup reports not found, with no error logged above debug level
+- **THEN** the lookup reports not found, and one info line logs the title and the year
 
 #### Scenario: Provider failure
 - **WHEN** OMDb answers `401`, answers invalid JSON, or does not answer within `metadata.timeout`
 - **THEN** the lookup returns an error that the caller treats as not found, and the failure is logged at warn level without the API key
 
+### Requirement: Title resolution
+When the `metadata` block has a `tmdb` block and OMDb does not find the title, the hub SHALL search TMDB with the title and the year, as a series when the name has a season/episode marker and as a movie otherwise, and query OMDb by the IMDb id of the first result. No request goes to TMDB when OMDb finds the title or fails. When TMDB finds no id or fails, the title counts as not found. A TMDB failure MUST be logged at warn level without the access token.
+
+#### Scenario: Title known to OMDb
+- **WHEN** OMDb finds `Chernobyl` with the year `2019`
+- **THEN** the lookup returns that title and no request goes to TMDB
+
+#### Scenario: Translated title
+- **WHEN** the name is `Los.juegos.del.hambre.Amanecer.en.la.cosecha.2026.WEB-DL.4k.HDR-Dual-Lat`, OMDb does not find the title and TMDB resolves it to `tt123`
+- **THEN** OMDb is queried by the id `tt123`
+
+#### Scenario: Title not resolved
+- **WHEN** OMDb does not find the title and TMDB returns no results
+- **THEN** the lookup reports not found
+
+#### Scenario: Resolver failure
+- **WHEN** OMDb does not find the title and TMDB answers `401` or does not answer within `metadata.timeout`
+- **THEN** the failure is logged at warn level and the lookup reports not found
+
 ### Requirement: Metadata configuration
-`hook[].config.metadata` SHALL accept `provider`, `api_key`, `base_url` (default `https://www.omdbapi.com`), `timeout` (default `5s`), `poster_width` (default `1000`) and `plot_max_chars` (default `200`). For `poster_width` and `plot_max_chars`, an absent key means the default and `0` means off. When the block is absent, no lookup is ever made. Config loading MUST fail, with an error naming the key, when `provider` is not `omdb`, when `api_key` is empty, or when `timeout`, `poster_width` or `plot_max_chars` is negative.
+`hook[].config.metadata` SHALL accept `provider`, `api_key`, `base_url` (default `https://www.omdbapi.com`), `timeout` (default `5s`), `poster_width` (default `1000`), `plot_max_chars` (default `200`) and an optional `tmdb` block with `access_token` and `base_url` (default `https://api.themoviedb.org/3`). For `poster_width` and `plot_max_chars`, an absent key means the default and `0` means off. When the block is absent, no lookup is ever made. Config loading MUST fail, with an error naming the key, when `provider` is not `omdb`, when `api_key` or `tmdb.access_token` is empty, or when `timeout`, `poster_width` or `plot_max_chars` is negative.
 
 #### Scenario: Block absent
 - **WHEN** the `qbittorrent` hook has no `metadata` block
@@ -57,6 +76,10 @@ When the hook has a `metadata` block with `provider: omdb`, the hub SHALL query 
 #### Scenario: Missing key
 - **WHEN** the block has `provider: omdb` and an empty `api_key`
 - **THEN** config loading fails with an error that names `hook.qbittorrent.config.metadata.api_key`
+
+#### Scenario: Missing TMDB token
+- **WHEN** the block has a `tmdb` block with an empty `access_token`
+- **THEN** config loading fails with an error that names `hook.qbittorrent.config.metadata.tmdb.access_token`
 
 #### Scenario: Unknown provider
 - **WHEN** the block has `provider: imdb`

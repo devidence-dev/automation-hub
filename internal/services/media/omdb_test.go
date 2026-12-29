@@ -91,3 +91,16 @@ func checkOMDbMetadata(t *testing.T, tt omdbLookupCase, m *Metadata) {
 		t.Fatalf("metadata %#v, want %#v", *m, tt.want)
 	}
 }
+
+func TestOMDbLookupByID(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("i") != "tt1" || q.Has("t") || q.Has("y") {
+			t.Errorf("query %q, want only the IMDb id", r.URL.RawQuery)
+		}
+		_, _ = fmt.Fprint(w, omdbFoundBody)
+	}))
+	defer s.Close()
+	if _, err := NewOMDb(s.URL, "secret", time.Second, 0).Lookup(context.Background(), Release{Title: "Example", Year: "2021", IMDbID: "tt1"}); err != nil {
+		t.Fatal(err)
+	}
+}

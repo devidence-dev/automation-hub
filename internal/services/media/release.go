@@ -6,9 +6,10 @@ import (
 )
 
 // Release is the identifying information extracted from a torrent name.
+// IMDbID is empty until an IDResolver identifies the release.
 type Release struct {
-	Title, Year, Episode string
-	Tags                 []string
+	Title, Year, Episode, IMDbID string
+	Tags                         []string
 }
 
 // QualityTokens identifies release information that terminates a title.

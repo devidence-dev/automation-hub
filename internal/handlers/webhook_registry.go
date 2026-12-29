@@ -80,6 +80,9 @@ func newTorrentRoute(hook config.WebhookConfig, env RouteEnv) (Route, error) {
 		if err != nil {
 			return Route{}, err
 		}
+		if m.TMDB != nil {
+			provider = media.WithIDResolver(provider, media.NewTMDB(m.TMDB.BaseURL, m.TMDB.AccessToken, m.Timeout), env.Logger)
+		}
 		handler.provider = provider
 		handler.catalog = env.Catalog
 		handler.plotMaxChars = m.EffectivePlotMaxChars()

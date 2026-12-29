@@ -35,6 +35,7 @@ func TestMetadataConfig(t *testing.T) {
 		{name: "explicit values", m: metadataCfg(intPtr(500), intPtr(80)), wantWidth: 500, wantPlot: 80},
 		{name: "negative width", m: metadataCfg(intPtr(-1), nil), want: "poster_width"},
 		{name: "negative plot length", m: metadataCfg(nil, intPtr(-1)), want: "plot_max_chars"},
+		{name: "empty TMDB token", m: &MetadataConfig{Provider: "omdb", APIKey: "key", TMDB: &TMDBConfig{AccessToken: " "}}, want: "tmdb.access_token"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := []WebhookConfig{{Name: "qbittorrent", Config: WebhookProcessorConfig{Metadata: tt.m}}}
@@ -60,6 +61,22 @@ func checkMetadataConfig(t *testing.T, tt metadataConfigCase, err error) {
 	}
 	if tt.m != nil && (*tt.m.PosterWidth != tt.wantWidth || *tt.m.PlotMaxChars != tt.wantPlot) {
 		t.Fatalf("poster width %d plot length %d, want %d and %d", *tt.m.PosterWidth, *tt.m.PlotMaxChars, tt.wantWidth, tt.wantPlot)
+	}
+}
+
+func TestTMDBBaseURLDefault(t *testing.T) {
+	for _, tt := range []struct{ name, baseURL, want string }{
+		{name: "absent", want: DefaultTMDBBaseURL},
+		{name: "configured", baseURL: "http://localhost", want: "http://localhost"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := metadataCfg(nil, nil)
+			m.TMDB = &TMDBConfig{AccessToken: "token", BaseURL: tt.baseURL}
+			err := validateHooks([]WebhookConfig{{Name: "qbittorrent", Config: WebhookProcessorConfig{Metadata: m}}})
+			if err != nil || m.TMDB.BaseURL != tt.want {
+				t.Fatalf("base URL %q, error %v, want %q", m.TMDB.BaseURL, err, tt.want)
+			}
+		})
 	}
 }
 

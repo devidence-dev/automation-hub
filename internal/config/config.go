@@ -476,6 +476,7 @@ type WebhookConfig struct {
 
 const DefaultMetadataBaseURL = "https://www.omdbapi.com"
 const DefaultMetadataTimeout = 5 * time.Second
+const DefaultTMDBBaseURL = "https://api.themoviedb.org/3"
 
 // Defaults of the poster and plot settings of the metadata card. Each applies when its key is absent.
 const (
@@ -491,6 +492,14 @@ type MetadataConfig struct {
 	// PosterWidth and PlotMaxChars are pointers so that an absent key (default) differs from 0 (off).
 	PosterWidth  *int `mapstructure:"poster_width"`
 	PlotMaxChars *int `mapstructure:"plot_max_chars"`
+	// TMDB enables title resolution when the provider does not know the title; nil looks up by title only.
+	TMDB *TMDBConfig `mapstructure:"tmdb"`
+}
+
+// TMDBConfig configures the TMDB search that finds the IMDb id of translated titles. It shares the metadata timeout.
+type TMDBConfig struct {
+	AccessToken string `mapstructure:"access_token"`
+	BaseURL     string `mapstructure:"base_url"`
 }
 
 // EffectivePosterWidth returns poster_width, DefaultMetadataPosterWidth when unset.
@@ -1330,7 +1339,7 @@ func validateHookMetadata(hook *WebhookConfig) error {
 	return nil
 }
 
-// validateMetadataFields rejects an unsupported provider, an empty API key and a negative timeout, poster width or plot length. The error names the hook and the key.
+// validateMetadataFields rejects an unsupported provider, an empty API key or TMDB token, and a negative timeout, poster width or plot length. The error names the hook and the key.
 func validateMetadataFields(hookName string, m *MetadataConfig) error {
 	if m.Provider != "omdb" {
 		return fmt.Errorf("hook.%s.config.metadata.provider must be omdb", hookName)
@@ -1347,10 +1356,13 @@ func validateMetadataFields(hookName string, m *MetadataConfig) error {
 	if m.PlotMaxChars != nil && *m.PlotMaxChars < 0 {
 		return fmt.Errorf("hook.%s.config.metadata.plot_max_chars must not be negative, got %d", hookName, *m.PlotMaxChars)
 	}
+	if m.TMDB != nil && strings.TrimSpace(m.TMDB.AccessToken) == "" {
+		return fmt.Errorf("hook.%s.config.metadata.tmdb.access_token must not be empty", hookName)
+	}
 	return nil
 }
 
-// applyMetadataDefaults fills the timeout, base URL, poster width and plot length that the metadata lookup leaves unset.
+// applyMetadataDefaults fills the timeout, base URLs, poster width and plot length that the metadata lookup leaves unset.
 func applyMetadataDefaults(m *MetadataConfig) {
 	if m.Timeout == 0 {
 		m.Timeout = DefaultMetadataTimeout
@@ -1363,6 +1375,9 @@ func applyMetadataDefaults(m *MetadataConfig) {
 	}
 	if m.PlotMaxChars == nil {
 		m.PlotMaxChars = intPtr(DefaultMetadataPlotMaxChars)
+	}
+	if m.TMDB != nil && m.TMDB.BaseURL == "" {
+		m.TMDB.BaseURL = DefaultTMDBBaseURL
 	}
 }
 

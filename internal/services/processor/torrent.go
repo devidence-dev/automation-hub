@@ -117,7 +117,7 @@ func (p *TorrentProcessor) lookupMetadata(release media.Release) *media.Metadata
 		return metadata
 	}
 	if errors.Is(err, media.ErrNotFound) {
-		p.logger.Debug("Metadata not found")
+		p.logger.Info("Metadata not found, sending the plain template", zap.String("title", release.Title), zap.String("year", release.Year))
 	} else {
 		p.logger.Warn("Metadata lookup failed", zap.Error(err))
 	}
